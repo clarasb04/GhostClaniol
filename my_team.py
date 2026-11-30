@@ -1,781 +1,838 @@
-# Licensing Information: You are free to use or extend these projects for
+# claniol
+# ---------------
+# Licensing Information:  You are free to use or extend these projects for
 # educational purposes provided that (1) you do not distribute or publish
-# solutions, (2) you retain this notice, and (3) you provide clear attribution
-# to UC Berkeley, including a link to http://ai.berkeley.edu.
-#
-# The Pacman AI projects were developed at UC Berkeley. The core projects and
-# autograders were created by John DeNero and Dan Klein. Student-side autograding
-# was added by Brad Miller, Nick Hay, and Pieter Abbeel.
+# solutions, (2) you retain this notice, and (3) you provide clear
+# attribution to UC Berkeley, including a link to http://ai.berkeley.edu.
+# 
+# Attribution Information: The Pacman AI projects were developed at UC Berkeley.
+# The core projects and autograders were primarily created by John DeNero
+# (denero@cs.berkeley.edu) and Dan Klein (klein@cs.berkeley.edu).
+# Student side autograding was added by Brad Miller, Nick Hay, and
+# Pieter Abbeel (pabbeel@cs.berkeley.edu).
 
-#Monte Carlo tree search guided by fixed attack and defense weights.
 
-import math
-import random
+# claniol
+# ---------------
+# Licensing Information: Please do not distribute or publish solutions to this
+# project. You are free to use and extend these projects for educational
+# purposes. The Pacman AI projects were developed at UC Berkeley, primarily by
+# John DeNero (denero@cs.berkeley.edu) and Dan Klein (klein@cs.berkeley.edu).
+# For more info, see http://inst.eecs.berkeley.edu/~cs188/sp09/pacman.html
+
 from collections import deque
-from sys import maxsize
-from time import perf_counter
+from heapq import heappop, heappush
 
-from contest.capture import SIGHT_RANGE
+from contest.capture import MIN_FOOD, SIGHT_RANGE
 from contest.capture_agents import CaptureAgent
 from contest.game import Actions, Directions
-from contest.util import Counter, manhattan_distance
 
 
-ATTACK_WEIGHTS = {
-    'closest_food_dist': -20.0,
-    'active_ghost_dist': -10.0,
-    'dead_end_risk': -30.0,
-    'carrying_risk': -10.0,
-    'is_stop': -15.0,
-    'bias': -1.5,
-    'successor_score': 20.0,
-    'ghosts_one_step_away': -40.0,
-    'capsule_pickup': 20.0,
-}
-
-DEFENSE_WEIGHTS = {
-    'bias': -1.5,
-    'num_invaders': -12.0,
-    'distance_from_middle': -8.0,
-    'distance_from_closest_invader': -20.0,
-    'scared_distance': -16.0,
-    'is_home': 12.0,
-    'is_stop': -1.5,
-}
-
-GAMMA = .8
-CARRY_LIMIT = 5
-POWER_LIMIT = 5
-POWER_CARRY_TIME = 8
-ENTRY_GUARD_DISTANCE = 3
-ENTRY_SWITCH_MARGIN = 3
-LATE_GAME_MOVES = 100
-QUIET_DEFENSE_TURNS = 25
-MCTS_TIME_BUDGET = .9
-SEARCH_ITERATIONS = 80000
-SEARCH_DEPTH = 5
-ROLLOUT_DEPTH = 2
-UCT_BALANCER = 3.0
-RANDOM_EXPANSION = False  #true shuffles untried moves. False starts with the best heuristic score
-ROLLOUT_RANDOM_CHANCE = .25  # chance to sample from the top moves instead of always picking the best
-ROLLOUT_CANDIDATES = 2  #only include x moves in rollout candidates
-LEAF_HEURISTIC_WEIGHT = 1.0  #this shoulkd be set to 0 to use only rewards observed in simulations
+#"infinite" distance (not reachable)
+FAR = 10000
+OFFENSE = "offense"
+DEFENSE = "defense"
 
 
-def create_team(first_index, second_index, is_red,
-                first='OffensiveReflexAgent', second='DefensiveReflexAgent', num_training=0):
-
-    return [
-        MCTSAgent(first_index, 'attack'),
-        MCTSAgent(second_index, 'defend'),
-    ]
-
-#map dead-end tiles to (exit tile, steps to exit), or None if there is no exit
-def find_dead_ends(walls):
-    #build an "adjacency list" (its a dictionary but still the same concept)
-    neighbors = {}
-    for tile in walls.as_list(False):
-        neighbor_set = set(Actions.get_legal_neighbors(tile, walls))
-        #have to remove the current tile
-        neighbors[tile] = neighbor_set - {tile}
-    # find all tiles that only have 1 neghbour and initialize our queue with those
-    dead_ends = deque()
-    for tile, tiles_next_to_tile in neighbors.items():
-        if len(tiles_next_to_tile) <= 1:
-            dead_ends.append(tile)
-    
-    parents = {}
-    while dead_ends:
-        tile = dead_ends.popleft()
-        # there can only be 1 neighbor/parent bc we always remove the second neighbor of the corridor (*)
-        remaining_neighbors = neighbors.pop(tile)
-        parent = None
-
-        if remaining_neighbors:
-            parent = remaining_neighbors.pop()
-
-        parents[tile] = parent
+def create_team(first_index, second_index, is_red, **opts):
+    #both agents share the same TeamPlan (maze tables, enemy beliefs, who defends)
+    team = TeamPlan((first_index, second_index), is_red)
+    agents = []
+    for index in team.indices:
+        agents.append(RouteAgent(index, team))
+    return agents
 
 
-        if parent is not None:
-            #(*) since here we remove the current tile to the parent, when we go pop the parent from dead_ends there will be at most 1 "neighbour"
-            neighbors[parent].remove(tile)
-            # If it is not 1 then we have left the corridor so we dont add it to dead_ends
-            if len(neighbors[parent]) == 1:
-                dead_ends.append(parent)
+#solves the chase game between a ghost and a pacman on one half of the maze
+# they move one after the other. the pacman can stay, go back, or leave the half through any crossing
+# (then it is safe). the ghost can never leave the half
+# for every (ghost cell, pacman cell) and whose turn it is we store a "rank":
+#  0 means the ghost can NOT force a catch (the pacman can always escape)
+#  a number > 0 means the ghost can force a catch, and the smaller the number the faster
+#  (rank 1 = they are already on the same square, the catch already happened)
+#we compute it backwards from the catches (retrograde analysis), like the escape table in DeepClaniol
+#but here we also get how many moves the catch takes
+class Pursuit:
+    def __init__(self, cells, steps, exits):
+        n = len(cells)
+        self.size = n
 
-    exits = {}
-    
-    # we go back bc to know the "exit tile" of the corridor for the furtherst tile we need to know the one for "furthest tile-1"
-    for tile, parent in reversed(parents.items()):
-        # A parent missing from exits was never removed, so it is the exit itself.
-        # A exit_tile of None means there was no exit (it was closed off, i don't know if this can happen but just in case.)
-        if parent is None:
-            exits[tile] = None
-            continue
-        #if we still havent processed anything set the distance to 0 (because it is the "preivous" distance and in the last line we will add 1)
-        exit_route = (parent,0) 
-        if parent in exits:
-            exit_route =exits[parent]
-        
-        if exit_route is None:
-            exits[tile] = None
+        #give the cells of this half their own numbers 0..n-1 ("local" numbers)
+        self.local = {}
+        for i in range(n):
+            self.local[cells[i]] = i
+
+        #moves[i] = local numbers of the cells you can go to from local cell i (staying included)
+        moves = []
+        for cell in cells:
+            options = []
+            for other in steps[cell]:
+                options.append(self.local[other])
+            moves.append(options)
+
+        #number of options the pacman has from each cell. a crossing has one more option: leaving the
+        #half, and that one is never a loss
+        degree = []
+        for i in range(n):
+            options = len(moves[i])
+            if cells[i] in exits:
+                options += 1
+            degree.append(options)
+
+        #ghost_rank[ghost][pacman]: rank when the ghost moves next
+        #pacman_rank[ghost][pacman]: rank when the pacman moves next
+        self.ghost_rank = []
+        self.pacman_rank = []
+        #options_left[ghost][pacman]: pacman moves we dont know yet to be losing (when it gets to 0, every
+        #move loses so the position is lost)
+        options_left = []
+        for ghost in range(n):
+            self.ghost_rank.append([0] * n)
+            self.pacman_rank.append([0] * n)
+            options_left.append(list(degree))
+
+        #start with the catches: ghost and pacman on the same square (rank 1)
+        #the queue has the lost positions we still have to look backwards from
+        queue = deque()
+        for i in range(n):
+            self.ghost_rank[i][i] = 1
+            self.pacman_rank[i][i] = 1
+            queue.append(("ghost moves", i, i))
+            queue.append(("pacman moves", i, i))
+
+        while queue:
+            turn, ghost, pacman = queue.popleft()
+            if turn == "ghost moves":
+                #this position (ghost to move) is lost for the pacman. the positions before it are the ones
+                #where the pacman moved here, from any cell next to this one
+                rank = self.ghost_rank[ghost][pacman] + 1
+                for previous in moves[pacman]:
+                    #we already know that one
+                    if self.pacman_rank[ghost][previous]:
+                        continue
+                    #one more pacman move from there loses
+                    options_left[ghost][previous] -= 1
+                    #if all of them lose, the pacman is lost there
+                    if options_left[ghost][previous] == 0:
+                        self.pacman_rank[ghost][previous] = rank
+                        queue.append(("pacman moves", ghost, previous))
+            else:
+                # this position (pacman to move) is lost. the ghost just needs ONE move to get here, so every
+                #position where the ghost was next to here (ghost to move) is lost too
+                rank = self.pacman_rank[ghost][pacman] + 1
+                for previous in moves[ghost]:
+                    if not self.ghost_rank[previous][pacman]:
+                        self.ghost_rank[previous][pacman] = rank
+                        queue.append(("ghost moves", previous, pacman))
+
+    #rank of the position with the hunter (ghost) and the runner (pacman) on these cells
+    #hunter_moves = True if the ghost moves next, False if the pacman moves next
+    def rank(self, hunter, runner, hunter_moves):
+        if hunter_moves:
+            table = self.ghost_rank
         else:
-            exit_tile, distance = exit_route
-            exits[tile] = exit_tile, distance + 1
-    return exits
-
-#nodes of the MCTS treeS
-class SearchNode:
-    def __init__(self, state, actions, action=None, reward=0.0):
-        self.state = state
-        self.untried = actions
-
-        self.action = action
-        self.reward = reward
-        self.children = []
-        self.visits = 0
-
-        self.total = 0.0
+            table = self.pacman_rank
+        return table[self.local[hunter]][self.local[runner]]
 
 
+#everything about the maze that doesnt change during the game
+class Maze:
+    def __init__(self, walls, red, food):
+        #all the free squares, column by column (x) and inside each column bottom to top (y)
+        self.cells = []
+        for x in range(walls.width):
+            for y in range(walls.height):
+                if not walls[x][y]:
+                    self.cells.append((x, y))
+        #ids[(x, y)] = number of that cell
+        self.ids = {}
+        for i in range(len(self.cells)):
+            self.ids[self.cells[i]] = i
 
-    def uct(self, parent_visits):
-        exploitation = self.total / self.visits
-        exploration = UCT_BALANCER * math.sqrt(math.log(parent_visits) / self.visits)
-        return exploitation + exploration
+        #home[cell] = True if the cell is on our half (red has the columns x < width // 2)
+        self.home = []
+        for x, y in self.cells:
+            self.home.append((x < walls.width // 2) == red)
+
+        #halves[True] = cells of our half, halves[False] = cells of the enemy half
+        self.halves = {True: [], False: []}
+        for cell in range(len(self.cells)):
+            self.halves[self.home[cell]].append(cell)
+
+        #edges[cell] = the neighbouring cells (left, right, down, up) that are not walls
+        self.edges = []
+        for x, y in self.cells:
+            neighbours = []
+            for square in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if square in self.ids:
+                    neighbours.append(self.ids[square])
+            self.edges.append(tuple(neighbours))
+
+        #steps[cell] = neighbours on the same half as the cell, plus the cell itself (staying)
+        #this is how a ghost moves (it cant leave its half) and how we measure distances inside one half
+        self.steps = []
+        for cell in range(len(self.cells)):
+            same_half = []
+            for other in self.edges[cell]:
+                if self.home[other] == self.home[cell]:
+                    same_half.append(other)
+            self.steps.append(tuple(same_half) + (cell,))
+
+        #gates[side] = cells of that half that have a neighbour on the other half (the crossings)
+        self.gates = {True: [], False: []}
+        for side in (True, False):
+            for cell in self.halves[side]:
+                for other in self.edges[cell]:
+                    if self.home[other] != side:
+                        self.gates[side].append(cell)
+                        break
+
+        #gate_pair[gate] = the cell right on the other side of that crossing
+        self.gate_pair = {}
+        for side in (True, False):
+            for gate in self.gates[side]:
+                for other in self.edges[gate]:
+                    if self.home[gate] != self.home[other]:
+                        self.gate_pair[gate] = other
+                        break
+
+        #dist: distances without crossing the middle (inside one half), full_dist: normal distances
+        self.dist = self.distances(self.steps)
+        self.full_dist = self.distances(self.edges)
+
+        #escape[cell] = moves to leave the half the cell is on (go to a crossing and step over)
+        self.escape = []
+        for cell in range(len(self.cells)):
+            side = self.home[cell]
+            options = []
+            for gate in self.gates[side]:
+                options.append(self.dist[cell][gate] + 1)
+            if options:
+                self.escape.append(min(options))
+            else:
+                self.escape.append(FAR)
+
+        #one pursuit table for each half
+        self.pursuit = {}
+        for side in (True, False):
+            self.pursuit[side] = Pursuit(self.halves[side], self.steps, set(self.gates[side]))
+
+        #food_near[food cell] = other food cells within 4 steps (to prefer food that is in groups)
+        food = self.encode(food)
+        self.food_near = {}
+        for cell in food:
+            close = []
+            for other in food:
+                if other != cell and self.dist[cell][other] <= 4:
+                    close.append(other)
+            self.food_near[cell] = close
+
+    #breadth first search from every cell. edges[cell] = cells you can go to from there
+    def distances(self, edges):
+        result = []
+        for source in range(len(edges)):
+            dist = [FAR] * len(edges)
+            dist[source] = 0
+            queue = deque([source])
+            while queue:
+                cell = queue.popleft()
+                step = dist[cell] + 1
+                for other in edges[cell]:
+                    #first time we reach it is the shortest
+                    if dist[other] == FAR:
+                        dist[other] = step
+                        queue.append(other)
+            result.append(dist)
+        return result
+
+    #list of (x, y) -> set of cell numbers
+    def encode(self, points):
+        cells = set()
+        for point in points:
+            cells.add(self.ids[point])
+        return cells
 
 
-class MCTSAgent(CaptureAgent):
-    def __init__(self, index, role):
-        super().__init__(index)
-        self.role = role
-        self.starting_role = role
-        # different weights if attack or defend
-        if role == 'attack':
-            self.weights = Counter(ATTACK_WEIGHTS)
+#what the 2 agents share: the maze, where we think the enemies are, who defends, where each one is going
+class TeamPlan:
+    def __init__(self, indices, red):
+        self.indices = indices
+        self.red = red
+        self.maze = None
+        #the agent that defends (the second one at the start)
+        self.keeper = indices[1]
+        # agent index -> cell it is going to (so the two raiders dont go for the same food)
+        self.targets = {}
+
+    #called once at the start of the game by the first agent
+    def start(self, state, agent):
+        walls = state.get_walls()
+        food = agent.get_food(state).as_list()
+        # build once per match and share the tables between the two agents
+        self.maze = Maze(walls, self.red, food)
+        self.enemies = agent.get_opponents(state)
+        #belief[enemy] = {cell: probability}, at the start we know where they are
+        self.belief = {}
+        for enemy in self.enemies:
+            start_cell = self.maze.ids[state.get_agent_position(enemy)]
+            self.belief[enemy] = {start_cell: 1.0}
+        self.clock = state.data.timeleft
+        self.defended = self.maze.encode(agent.get_food_you_are_defending(state).as_list())
+        self.defended_capsules = self.maze.encode(agent.get_capsules_you_are_defending(state))
+        #food we have to bring home to win (all the food minus the MIN_FOOD that can stay), as an average
+        #of both sides
+        self.goal = (len(food) + len(self.defended)) / 2 - MIN_FOOD
+        #time when the keeper last changed (FAR = never)
+        self.roles_since = FAR
+        #food our team had brought home at the last update
+        self.last_bank = 0
+        for index in self.indices:
+            self.last_bank += state.get_agent_state(index).num_returned
+        #moves since we last brought food home
+        self.quiet = 0
+
+    #update the beliefs about where the enemies are. positions = {agent index: cell} of the agents we see
+    def update(self, state, agent, positions):
+        maze = self.maze
+        clock = state.data.timeleft
+
+        #moves made since the last update (the engine counts timeleft down by 1 every move)
+        if self.clock is not None and clock is not None:
+            elapsed = max(0, self.clock - clock)
         else:
-            self.weights = Counter(DEFENSE_WEIGHTS)
-        self.gamma = GAMMA
-        self.carry_limit = CARRY_LIMIT
-        self.power_limit = POWER_LIMIT
-        self.mcts_time_budget = MCTS_TIME_BUDGET
-        self.food_cache = None
-    
-    def register_initial_state(self, game_state):
-        super().register_initial_state(game_state) #precomputer maze distances
-        #get relevant info like positions of all pacmans and walls and the middle
-        self.start = game_state.get_agent_position(self.index)
-        self.opponents = self.get_opponents(game_state)
+            elapsed = 2
+        #who made those moves (agents move in order 0, 1, 2, 3, 0, ...)
+        num_agents = state.get_num_agents()
+        movers = []
+        for moves_ago in range(elapsed, 0, -1):
+            movers.append((agent.index - moves_ago) % num_agents)
+        self.clock = clock
 
-        walls = game_state.get_walls()
-        self.middle = walls.width // 2
+        #food or capsules we defend that disappeared since last time (someone ate them)
+        defended = maze.encode(agent.get_food_you_are_defending(state).as_list())
+        capsules = maze.encode(agent.get_capsules_you_are_defending(state))
+        eaten = (self.defended - defended) | (self.defended_capsules - capsules)
+        self.defended = defended
+        self.defended_capsules = capsules
 
-        left_border = self.middle - 1
-        right_border = self.middle
-        if self.red:
-            home_border = left_border
-        else:
-            home_border = right_border
-        #open tiles in the boundary to be able to cross
-        self.home_boundary = []
-        for y in range(walls.height):
-            if not walls[left_border][y] and not walls[right_border][y]:
-                self.home_boundary.append((home_border, y))
+        #the agent that is moving now (the sonar distances are measured from it)
+        observer = maze.cells[positions[agent.index]]
+        #where our agents are (what we can see)
+        eyes = []
+        for index in self.indices:
+            eyes.append(maze.cells[positions[index]])
+        enemy_movers = []
+        for mover in movers:
+            if mover in self.enemies:
+                enemy_movers.append(mover)
 
-        #both agents need these bc they can change roles during the game
-        self.home_boundary = [
-            tile for tile in self.home_boundary if self.get_maze_distance(self.start, tile) < maxsize
-        ]
-        self.enemy_entries = [
-            (x + (1 if self.red else -1), y) for x, y in self.home_boundary
-        ]
-        self.dead_ends = find_dead_ends(walls)
-        self.attack_entry = None
-        self.quiet_turns = 0
-        self.food_alarm = None
-        self.inferred_invaders = {}
-        self.defended_food = set(self.get_food_you_are_defending(game_state).as_list())
-        self.home_tiles = [
-            tile for tile in walls.as_list(False)
-            if self.is_home(tile) and self.get_maze_distance(self.start, tile) < maxsize
-        ]
-        self.patrol_points = self.find_patrol_points(walls.height // 2)
-        self.patrol_index = 0
-        if self.starting_role == 'attack':
-            self.patrol_index = len(self.patrol_points) - 1
-        self.guard_position = self.patrol_points[self.patrol_index]
-
-    def find_patrol_points(self, middle_row):
-        if not self.home_boundary:
-            return [self.start]
-
-        #count how much food each crossing leads to, then pick crossings in different lanes
-        food_counts = Counter()
-        for food in self.defended_food:
-            crossing = min(self.home_boundary, key=lambda tile: self.get_maze_distance(tile, food))
-            food_counts[crossing] += 1
-
-        center = min(self.home_boundary, key=lambda tile: abs(tile[1] - middle_row))
-        points = [center]
-        lane_size = max(1, len(self.home_boundary) // 3)
-        for lane in (self.home_boundary[:lane_size], self.home_boundary[-lane_size:]):
-            lane = [tile for tile in lane if tile not in points]
-            if lane:
-                points.append(max(lane, key=lambda tile: (food_counts[tile], abs(tile[1] - center[1]))))
-        return points
-
-
-    def is_home(self, position):
-        return (position[0] < self.middle) == self.red
-
-
-
-    #find smallest distance to the target coordinates
-    def nearest_distance(self, position, targets):
-        nearest = None
-        
-        for target in targets:
-
-            distance = self.get_maze_distance(position, target)
-            if nearest is None or distance < nearest:
-                nearest = distance
-
-        if nearest is None:
-            return 0
-        return nearest
-
-    # get invaders (the ones that are pacmans)
-    def invaders(self, state):
-        invaders = []
-        for index in self.opponents:
-            opponent = state.get_agent_state(index)
-            if opponent.is_pacman:
-                invaders.append(opponent)
-        return invaders
-
-    def determine_role(self, state, invaders):
-        if state.data.timeleft <= LATE_GAME_MOVES:
-            score = self.get_score(state)
-            if score > 0:
-                return 'defend'
-            if score < 0:
-                return 'attack'
-        if not invaders and self.quiet_turns >= QUIET_DEFENSE_TURNS:
-            return 'attack'
-        return self.starting_role
-
-    def food_positions(self, state):
-        if self.food_cache is None:
-            return frozenset(self.get_food(state).as_list())
-
-        #successors share the food grid until someone eats or drops food
-        grid_data = state.data.food.data
-        key = id(grid_data)
-        if key not in self.food_cache:
-            food = frozenset(self.get_food(state).as_list())
-            self.food_cache[key] = (grid_data, food)
-        return self.food_cache[key][1]
-
-    def time_to_return(self, state, position):
-        home_distance = self.nearest_distance(position, self.home_boundary)
-        return home_distance + 4 >= state.data.timeleft // state.get_num_agents()
-
-    def should_return(self, state, food, ghosts):
-        actor = state.get_agent_state(self.index)
-        carried = actor.num_carrying
-        if not actor.is_pacman or not carried:
-            return False
-        position = actor.get_position()
-        if len(food) <= 2 or self.time_to_return(state, position):
-            return True
-        if ghosts and self.nearest_distance(position, ghosts) <= (3 if carried == 1 else 5):
-            return True
-
-        #keep eating if the enemy ghosts will still be scared for a while
-        if carried < self.carry_limit:
-            return False
-        for index in self.opponents:
-            opponent = state.get_agent_state(index)
-            if not opponent.is_pacman and opponent.scared_timer <= POWER_CARRY_TIME:
-                return True
-        return False
-
-    #get positions of enemies you can see
-    def active_ghost_positions(self, state):
-        positions = []
-        for index in self.opponents:
-            opponent = state.get_agent_state(index)
-            if opponent.is_pacman or opponent.scared_timer >= self.power_limit:
+        for enemy in self.enemies:
+            #we see it: we know exactly where it is
+            if enemy in positions:
+                self.belief[enemy] = {positions[enemy]: 1.0}
                 continue
-            position = opponent.get_position()
+
+            invader = state.get_agent_state(enemy).is_pacman
+            #it was the only enemy that moved and exactly one of our food/capsules disappeared: its there
+            if invader and len(enemy_movers) == 1 and enemy_movers[0] == enemy and len(eaten) == 1:
+                eaten_cell = list(eaten)[0]
+                self.belief[enemy] = {eaten_cell: 1.0}
+                continue
+
+            #for each move it made, spread its probability over its neighbours and staying still
+            prior = self.belief[enemy]
+            for _ in range(enemy_movers.count(enemy)):
+                expanded = {}
+                for node, probability in prior.items():
+                    options = maze.edges[node] + (node,)
+                    share = probability / len(options)
+                    for target in options:
+                        expanded[target] = expanded.get(target, 0.0) + share
+                prior = expanded
+
+            #keep the cells that agree with what we see: on the right half (a pacman is on our half), not
+            #close to our agents (we would see it), and possible with the noisy sonar distance
+            reading = state.get_agent_distances()[enemy]
+            valid = []
+            for node in maze.halves[invader]:
+                x, y = maze.cells[node]
+                seen = False
+                for eye_x, eye_y in eyes:
+                    if abs(x - eye_x) + abs(y - eye_y) <= SIGHT_RANGE:
+                        seen = True
+                        break
+                if seen:
+                    continue
+                distance = abs(x - observer[0]) + abs(y - observer[1])
+                if state.get_distance_prob(distance, reading):
+                    valid.append(node)
+
+            total = 0
+            for node in valid:
+                total += prior.get(node, 0.0)
+            if total:
+                #normal case: keep the valid cells and make it sum to 1 again
+                new_belief = {}
+                for node in valid:
+                    if node in prior:
+                        new_belief[node] = prior[node] / total
+                self.belief[enemy] = new_belief
+            elif valid:
+                #our map was wrong: every valid cell gets the same probability
+                new_belief = {}
+                for node in valid:
+                    new_belief[node] = 1.0 / len(valid)
+                self.belief[enemy] = new_belief
+            else:
+                # no idea where it is
+                self.belief[enemy] = {}
+
+        #count how long since we last brought food home
+        banked = 0
+        for index in self.indices:
+            banked += state.get_agent_state(index).num_returned
+        if banked != self.last_bank:
+            self.quiet = 0
+        else:
+            self.quiet += elapsed
+        self.last_bank = banked
+
+    #decide if this agent attacks or defends this turn
+    #turns = our moves left, lead = our score minus theirs
+    def role(self, agent, state, positions, invaders, turns, lead):
+        maze = self.maze
+        player = agent.index
+        mate = agent.mate
+        me = state.get_agent_state(player)
+        other = state.get_agent_state(mate)
+        #if we are already a pacman we keep attacking
+        if me.is_pacman:
+            return OFFENSE
+        if other.is_pacman:
+            #the teammate is attacking so we defend
+            self.keeper = player
+        elif invaders and (self.roles_since == FAR or self.roles_since - (self.clock or 0) > 12):
+            # hand off defense only when the other player has a clear head start
+            #(and not more than once every 12 moves)
+            #the invader carrying the most food
+            target = max(invaders, key=lambda i: state.get_agent_state(i).num_carrying)
+            if self.belief[target]:
+                #its most likely cell
+                node = max(self.belief[target], key=self.belief[target].get)
+                current = self.keeper
+                if current == player:
+                    alternate = mate
+                else:
+                    alternate = player
+                #swap if the other agent is more than 5 steps closer
+                if maze.dist[positions[alternate]][node] + 5 < maze.dist[positions[current]][node]:
+                    self.keeper = alternate
+                    self.roles_since = self.clock or 0
+
+        #winning at the end: everybody defends
+        if lead > 0 and turns <= 50:
+            return DEFENSE
+        if invaders and player == self.keeper:
+            return DEFENSE
+        if player != self.keeper:
+            return OFFENSE
+        # a stalled raid gets a second angle while our half is clear
+        #(nobody is invading, we are not winning and we havent banked food for a long time)
+        if not invaders and lead <= 0 and self.quiet >= 145 and turns > 28:
+            return OFFENSE
+        return DEFENSE
+
+
+class RouteAgent(CaptureAgent):
+    def __init__(self, index, team):
+        super().__init__(index)
+        self.team = team
+        #the index of the teammate
+        for other in team.indices:
+            if other != index:
+                self.mate = other
+                break
+        #True while we are carrying food back home
+        self.banking = False
+        #our last 12 cells (to avoid going back and forth)
+        self.recent = deque(maxlen=12)
+
+    def register_initial_state(self, state):
+        #we dont call CaptureAgent.register_initial_state bc we compute our own distances
+        self.red = self.team.red
+        self.register_team(self.get_team(state))
+        if self.team.maze is None:
+            self.team.start(state, self)
+
+    def choose_action(self, state):
+        team = self.team
+        maze = team.maze
+        #cell of every agent we can see
+        positions = {}
+        for i in range(state.get_num_agents()):
+            position = state.get_agent_position(i)
             if position is not None:
-                positions.append(position)
-        return positions
+                positions[i] = maze.ids[position]
+        team.update(state, self, positions)
+        pos = positions[self.index]
+        x, y = maze.cells[pos]
+        #moves[action] = cell we get to with that legal action
+        moves = {}
+        for action in state.get_legal_actions(self.index):
+            dx, dy = Actions.direction_to_vector(action)
+            moves[action] = maze.ids[x + dx, y + dy]
+        me = state.get_agent_state(self.index)
+        #enemies that are pacmans (on our half)
+        invaders = []
+        for enemy in team.enemies:
+            if state.get_agent_state(enemy).is_pacman:
+                invaders.append(enemy)
+        clock = state.data.timeleft
+        #our moves left (timeleft counts the moves of all 4 agents)
+        if clock is not None:
+            turns = (clock + 3) // 4
+        else:
+            turns = FAR
+        lead = self.get_score(state)
 
-    def update_attack_entry(self, state):
-        my_ag_state = state.get_agent_state(self.index)
-        if my_ag_state.is_pacman:
-            self.attack_entry = None
-            return
+        #if we are a normal ghost and we can eat an invader right now, do it
+        if not me.is_pacman and not me.scared_timer:
+            for action, node in moves.items():
+                if maze.home[node]:
+                    for invader in invaders:
+                        if positions.get(invader) == node:
+                            return action
 
-        if not self.enemy_entries:
-            return
-        ghosts = self.active_ghost_positions(state)
-        if self.attack_entry is not None:
-            if not ghosts or self.nearest_distance(self.attack_entry, ghosts) > ENTRY_GUARD_DISTANCE:
-                return
-        position = my_ag_state.get_position()
+        if team.role(self, state, positions, invaders, turns, lead) == DEFENSE:
+            self.banking = False
+            team.targets.pop(self.index, None)
+            return self.defend(state, moves, pos, positions, invaders)
+        self.recent.append(pos)
+        return self.raid(state, moves, pos, positions, turns, lead)
 
-        def entry_cost(entry):
-            cost = self.get_maze_distance(position, entry)
-            if ghosts:
-                distance = self.nearest_distance(entry, ghosts)
-                if distance <= ENTRY_GUARD_DISTANCE:
-                    cost += 5 + 5 * (ENTRY_GUARD_DISTANCE + 1 - distance)
-                if distance <= 1:
-                    cost += 10
+    #no invader to chase: go to the crossing that best covers where the enemies could come in
+    def patrol(self, pos, moves, positions):
+        team = self.team
+        maze = self.team.maze
+        gates = maze.gates[True]
+        if not gates:
+            return Directions.STOP
+        ally = positions[self.mate]
+        #weight of each of our crossings: more if an enemy is probably close to the other side of it
+        weights = []
+        for gate in gates:
+            enemy_gate = maze.gate_pair[gate]
+            near = 0
+            for belief in team.belief.values():
+                for node, prob in belief.items():
+                    near += prob / (2 + maze.dist[node][enemy_gate])
+            weights.append(1 + 14 * near)
+
+        #how badly we cover all the crossings if we stand on this cell (lower is better)
+        #a crossing our teammate is close to counts as covered (+5 bc it is not really defending)
+        def coverage(cell):
+            total = 0
+            for gate, weight in zip(gates, weights):
+                total += weight * (min(maze.dist[cell][gate], maze.dist[ally][gate] + 5)
+                                   + 0.25 * maze.dist[cell][gate])
+            return total
+
+        #best crossing to stand on (a bit closer is better), then the move that gets closer to it
+        target = min(gates, key=lambda gate: coverage(gate) + 0.5 * maze.dist[pos][gate])
+        return min(moves, key=lambda action: maze.dist[moves[action]][target])
+
+    def defend(self, state, moves, pos, positions, invaders):
+        team = self.team
+        maze = self.team.maze
+        #a defender never leaves our half
+        home_moves = {}
+        for action, cell in moves.items():
+            if maze.home[cell]:
+                home_moves[action] = cell
+        #invaders we have some idea where they are
+        tracked = []
+        for invader in invaders:
+            if team.belief[invader]:
+                tracked.append(invader)
+        if not tracked:
+            return self.patrol(pos, home_moves, positions)
+
+        scared = state.get_agent_state(self.index).scared_timer
+
+        #which invader to go for (lower = more urgent): close ones, ones carrying food, and ones we can
+        #surely catch (the pursuit table says so) first
+        def priority(i):
+            belief = team.belief[i]
+            carrying = state.get_agent_state(i).num_carrying
+            #expected distance to it
+            distance = 0
+            for node, p in belief.items():
+                distance += p * maze.dist[pos][node]
+            #we know exactly where it is and we are not scared
+            if len(belief) == 1 and not scared:
+                only_cell = list(belief.keys())[0]
+                rank = maze.pursuit[True].rank(pos, only_cell, hunter_moves=True)
+                if rank:
+                    return min(distance, rank / 2) - 6 - min(5, carrying)
+            return distance - min(8, 1.75 * carrying)
+
+        enemy = min(tracked, key=priority)
+        #its 16 most likely cells
+        likely = sorted(team.belief[enemy].items(), key=lambda item: -item[1])[:16]
+        carrying = state.get_agent_state(enemy).num_carrying
+        #for each likely cell: where we should go. if it carries food we cut it off on its way home
+        plans = []
+        for node, p in likely:
+            if carrying:
+                plans.append((node, p, self.cutoff(pos, node)))
+            else:
+                plans.append((node, p, node))
+        pursuit = maze.pursuit[True]
+
+        #expected cost of a move over the likely cells of the invader (lower is better)
+        def defense_cost(action):
+            cell = home_moves[action]
+            #small penalty for standing still
+            if action == Directions.STOP:
+                cost = 0.04
+            else:
+                cost = 0.0
+            for node, probability, cutoff in plans:
+                distance = maze.dist[cell][node]
+                if scared:
+                    #scared: go towards the cut off point but dont get within 3 of the invader
+                    value = maze.dist[cell][cutoff] + 9 * max(0, 3 - distance)
+                else:
+                    #if after this move we can force a catch, that is great (and faster is better)
+                    rank = pursuit.rank(cell, node, hunter_moves=False)
+                    if rank:
+                        value = 0.35 * rank - 30
+                    else:
+                        value = 0.7 * maze.dist[cell][cutoff] + 0.35 * distance
+                cost += probability * value
             return cost
 
-        #stick with our crossing unless the detour is enough better to be worth turning back
-        best_entry = min(self.enemy_entries, key=entry_cost)
-        if self.attack_entry is None or entry_cost(best_entry) + ENTRY_SWITCH_MARGIN < entry_cost(self.attack_entry):
-            self.attack_entry = best_entry
+        return min(home_moves, key=defense_cost)
 
-    #go home with food, go for a capsule under pressure, or keep going towards food
-    def attack_goals(self, state, my_ag_state, food, returning, ghosts, capsules):
-        position = my_ag_state.get_position()
-        if returning and (len(food) <= 2 or self.time_to_return(state, position)):
-            return self.home_boundary
-        if capsules and ghosts and self.nearest_distance(position, ghosts) <= 5:
-            #a nearby capsule is worth going for if we can get there ahead of the ghost
-            reachable = []
-            for capsule in capsules:
-                distance = self.get_maze_distance(position, capsule)
-                if distance <= min(6, self.nearest_distance(capsule, ghosts) + 1):
-                    reachable.append(capsule)
-            if reachable:
-                return reachable
-        if returning:
-            return self.home_boundary
-        if self.attack_entry is not None and not my_ag_state.is_pacman:
-            return [self.attack_entry]
-        return food
+    #intercept a loaded invader on a short path to a reachable crossing
+    #hunter = our cell, runner = the invader's cell. returns the cell we should go to
+    def cutoff(self, hunter, runner):
+        maze = self.team.maze
+        run = maze.dist[runner]
+        reach = maze.dist[hunter]
+        #our crossings, the closest to the invader first
+        gates = sorted(maze.gates[True], key=lambda gate: run[gate])
+        if not gates or run[gates[0]] >= FAR:
+            return runner
+        goal = gates[0]
+        #we cant get to its exit in time: just chase it
+        if reach[goal] > run[goal] + 1:
+            return runner
+        route = maze.dist[goal]
+        #cells on a shortest path from the invader to its exit that we reach before it (or right after)
+        #take the one closest to the invader (meet it as early as possible)
+        best = None
+        for cell in maze.halves[True]:
+            if run[cell] + route[cell] == run[goal] and reach[cell] <= run[cell] + 1:
+                if best is None or (run[cell], reach[cell]) < (run[best], reach[best]):
+                    best = cell
+        if best is None:
+            return goal
+        return best
 
-    def update_defense_targets(self, state, invaders):
-        position = state.get_agent_position(self.index)
-        hidden = [index for index in self.opponents
-                  if state.get_agent_state(index).is_pacman and state.get_agent_position(index) is None]
-        food = set(self.get_food_you_are_defending(state).as_list())
-        previous_food = self.defended_food
-        if len(self.observation_history) >= 2 and self.get_current_observation() is state:
-            previous = self.get_previous_observation()
-            previous_food = set(self.get_food_you_are_defending(previous).as_list())
-        self.defended_food = food
-
-        #a missing pellet tells us where a hidden invader just was
-        stolen = previous_food - food
-        if not hidden:
-            self.food_alarm = None
-        elif stolen:
-            self.food_alarm = min(stolen, key=lambda tile: (self.get_maze_distance(position, tile), tile))
-        elif self.food_alarm == position:
-            self.food_alarm = None
-
-        self.inferred_invaders = {}
-        noisy_distances = state.get_agent_distances()
-        if hidden and noisy_distances:
-            teammates = [state.get_agent_position(index) for index in self.agentsOnTeam]
-            unseen_tiles = [tile for tile in self.home_tiles
-                            if all(manhattan_distance(tile, teammate) > SIGHT_RANGE for teammate in teammates)]
-            for index in hidden:
-                possible = [tile for tile in unseen_tiles
-                            if state.get_distance_prob(manhattan_distance(position, tile), noisy_distances[index])]
-                if possible:
-                    #pick a tile near the center of the possible positions to see which lane to check
-                    center = (sum(x for x, y in possible) / len(possible),
-                              sum(y for x, y in possible) / len(possible))
-                    self.inferred_invaders[index] = min(possible, key=lambda tile: manhattan_distance(tile, center))
-
-        if not invaders and position == self.guard_position:
-            self.patrol_index = (self.patrol_index + 1) % len(self.patrol_points)
-            self.guard_position = self.patrol_points[self.patrol_index]
-
-    def defense_goals(self, state, actor, visible):
-        if actor.is_pacman:
-            return self.home_boundary
-        hidden = [index for index in self.opponents
-                  if state.get_agent_state(index).is_pacman and state.get_agent_position(index) is None]
-        if hidden and self.food_alarm is not None:
-            return visible + [self.food_alarm]
-        inferred = [self.inferred_invaders[index] for index in hidden if index in self.inferred_invaders]
-        return visible or inferred or [self.guard_position]
-
-
-    #collect the numbers used to score one possible move
-    def get_features(self, state, action):
-     
-        my_ag_state = state.get_agent_state(self.index)
-        
-        target = Actions.get_successor(my_ag_state.get_position(), action)
-
-        #add bias and if an action is not stop is_stop =0,, i have to turn it into float bc the heuristic will multiply it by the weight of stopping 
-        features = Counter(bias=1.0, is_stop=float(action == Directions.STOP))
-        
-        if self.role == 'attack':
-            self.attack_features(state, my_ag_state, target, features)
-        else:
-            self.defense_features(state, my_ag_state, target, features)
-        return features
-
-    def attack_features(self, state, my_ag_state, target, features):
-        food = self.food_positions(state)
-        capsules = self.get_capsules(state)
-        ghosts = self.active_ghost_positions(state)
-        target_is_home = self.is_home(target)
-        returning = self.should_return(state, food, ghosts)
-        goals = self.attack_goals(state, my_ag_state, food, returning, ghosts, capsules)
-        carried_fraction = my_ag_state.num_carrying / self.carry_limit
-
-        #reward returning food or picking up food
-        features['successor_score'] = 0
-        if target_is_home:
-            features['successor_score'] = carried_fraction
-        elif not returning and target in food:
-            features['successor_score'] = 1.0
-        features['capsule_pickup'] = float(target in capsules)
-
-        features['closest_food_dist'] = 0
-        if goals is not self.home_boundary:
-            features['closest_food_dist'] = scaled_distance(self.nearest_distance(target, goals))
-
-        #distance from crossing the middle matters more when returning
-        home_distance = self.nearest_distance(target, self.home_boundary)
-        if goals is self.home_boundary:
-            features['carrying_risk'] = scaled_distance(home_distance)
-        else:
-            features['carrying_risk'] = scaled_distance(home_distance) * (.25 * carried_fraction)
-
-        if target in capsules:
-            return
-
-        #a ghost across the border can cut us off even if this move stays on our side
-        if ghosts:
-            distance = self.nearest_distance(target, ghosts)
-            if target_is_home:
-                distance = max(2, distance)
-            else:
-                features['ghosts_one_step_away'] = sum(
-                    self.get_maze_distance(target, ghost) <= 1 for ghost in ghosts
-                )
-            features['active_ghost_dist'] = max(0, (5 - distance) / 5)
-        if not target_is_home:
-            features['dead_end_risk'] = self.dead_end_risk(state, target, ghosts)
-
-    def dead_end_risk(self, state, target, ghosts):
-        if target not in self.dead_ends:
-            return 0.0
-        escape = self.dead_ends[target]
-        if escape is None:
-            return 1.0
-
-        #a shallow dead end is fine if we can get to the exit ahead of the ghost
-        exit_tile, steps_to_escape = escape
-        if ghosts and self.nearest_distance(exit_tile, ghosts) <= steps_to_escape + 1:
-            return min(1.0, .2 * steps_to_escape)
-
-        #be a bit careful in deep corridors when we don't know where a ghost is
-        if steps_to_escape > 2:
-            for index in self.opponents:
-                opponent = state.get_agent_state(index)
-                if (not opponent.is_pacman and opponent.scared_timer < self.power_limit
-                        and opponent.get_position() is None):
-                    return min(.2, .035 * (steps_to_escape - 2))
-        return 0.0
-
-    #defensive heuristic for the proposed destination tile
-    def defense_features(self, state, my_ag_state, target, features):
-        invaders = self.invaders(state)
-        visible = [invader.get_position() for invader in invaders if invader.get_position() is not None]
-        target_is_home = self.is_home(target)
-        features['is_home'] = float(target_is_home)
-        catches = 0
-        if target_is_home and my_ag_state.scared_timer == 0:
-            catches = visible.count(target)
-        features['num_invaders'] = len(invaders) - catches
-
-        goals = self.defense_goals(state, my_ag_state, visible)
-        distance = self.nearest_distance(target, goals)
-        if my_ag_state.is_pacman or not invaders:
-            features['distance_from_middle'] = scaled_distance(distance)
-        elif my_ag_state.scared_timer:
-            features['scared_distance'] = scaled_distance(self.shadow_distance(distance))
-        else:
-            features['distance_from_closest_invader'] = scaled_distance(distance)
-
-    def shadow_distance(self, distance):
-        #stay 2 or 3 tiles away so we can chase as soon as the scared timer runs out
-        return 2 * max(0, 2 - distance) + max(0, distance - 3)
-
-    #estimate how promising a move is, seperated the "weights" so that it can be mroe easily tuned
-    def heuristic(self, state, action, at_cutoff=False):
-        features = self.get_features(state, action)
-        if at_cutoff and self.role == 'attack':
-            #keep the value of being near food, but count the pickup once it actually happens
-            features['closest_food_dist'] *= .25
-            features['successor_score'] = 0
-            features['capsule_pickup'] = 0
-        return features * self.weights
-
-    def ordered_actions(self, state, random_order=False):
-        #Put the best action last so the search can take it with pop()
-        if terminal(state):
-            return []
-        actions = list(state.get_legal_actions(self.index))
-        if random_order:
-            random.shuffle(actions)
-        else:
-            def action_score(action):
-                return self.heuristic(state, action)
-
-            actions.sort(key=action_score)
-        return actions
-   #scores the change between two boards (we added a few heuristic things it's not just the score and that is it)
-    def get_reward(self, state, action, successor):
-        before = state.get_agent_state(self.index)
-        after = successor.get_agent_state(self.index)
-        position = before.get_position()
-        target = Actions.get_successor(position, action)
-        respawned = after.get_position() == self.start and target != self.start
-        # i should put all of these "magic numbers" as macros 
-        # it should have a high reward for having a high score
-    
-        reward = 12 * (self.get_score(successor) - self.get_score(state))
-
-        #reward it if carried more than in the last turn, ofc if you lost pellets it subtracts(it is worse to die with pellets than without)
-        # shouldn't be punished for returning pellets
-        reward += 3 * (after.num_carrying - before.num_carrying + after.num_returned - before.num_returned)
-        #a capsule gives us time to eat or get away, so it is worth more than one pellet
-        capsules = self.get_capsules(state)
-        got_capsule = target in capsules and target not in self.get_capsules(successor)
-        if got_capsule:
-            reward += 20
-        #if we died, keep the penalty higher for defense
-        if respawned:
-            if self.role == 'attack':
-                return reward - 25
-            return reward - 40
-
-        after_position = after.get_position()
-        if self.role == 'attack':
-            food = self.food_positions(state)
-            ghosts = self.active_ghost_positions(state)
-            returning = self.should_return(state, food, ghosts)
-            goals = self.attack_goals(state, before, food, returning, ghosts, capsules)
-            progress = self.nearest_distance(position, goals) - self.nearest_distance(after_position, goals)
-            if goals is self.home_boundary:
-                progress *= 2
-            elif not before.is_pacman and not self.is_home(target):
-                progress += 2
-            if not self.is_home(target) and not got_capsule:
-                reward -= 6 * self.dead_end_risk(state, target, ghosts)
-        else:
-            invaders = self.invaders(state)
-            visible = [invader.get_position() for invader in invaders if invader.get_position() is not None]
-            goals = self.defense_goals(state, before, visible)
-            old_distance = self.nearest_distance(position, goals)
-            distance = self.nearest_distance(after_position, goals)
-            if before.scared_timer and invaders and not before.is_pacman:
-                progress = self.shadow_distance(old_distance) - self.shadow_distance(distance)
-            else:
-                progress = old_distance - distance
-            if self.is_home(target) and before.scared_timer == 0:
-                reward += 15 * visible.count(target)
-            if not self.is_home(target) and not before.is_pacman:
-                reward -= 5
-
-        #as always discourage stopping
-        if action == Directions.STOP:
-            reward -= .4
-        return reward + progress
-
-
-    #after choosing a testing move we simulate a round for mcts
-    def simulate_round(self, state, action):
-        #play our move first, then give each other player a turn.
-        successor = state.generate_successor(self.index, action)
-        for offset in range(1, successor.get_num_agents()):
-            if terminal(successor):
-                break
-            #index back to player 0 after the last player. Imagine we are looking at move player 2 then its 2->3->1->4
-            index = (self.index + offset) % successor.get_num_agents()
-            actor = successor.get_agent_state(index)
-            position = actor.get_position()
-            if position is None:
-                #a hidden player's turn still uses time and reduces their scared timer.
-                actor.scared_timer = max(0, actor.scared_timer - 1)
-                successor.data.timeleft -= 1
+    #enemy ghosts we see (cell and scared time) and the crossings an invader is about to use
+    def threats(self, state, positions):
+        maze = self.team.maze
+        ghosts = []
+        crossings = set()
+        for enemy in self.team.enemies:
+            actor = state.get_agent_state(enemy)
+            node = positions.get(enemy)
+            if node is None:
                 continue
-            legal = successor.get_legal_actions(index)
-            #if i can choose something other than stop choose it bc usually stop i sworse
-            moving = [move for move in legal if move != Directions.STOP] or legal
-            ours = successor.get_agent_state(self.index)
-            #a defender also guards its side when we're about to cross
-            guarding_entry = (not actor.is_pacman and not ours.is_pacman
-                              and self.get_maze_distance(position, ours.get_position()) <= 6)
-            if index in self.opponents and (actor.is_pacman != ours.is_pacman or guarding_entry):
-                #active ghosts chase Pacman, while Pacman can chase a scared ghost
-                chasing = bool(ours.scared_timer) if actor.is_pacman else not actor.scared_timer
-                if guarding_entry:
-                    guarding_moves = [move for move in legal
-                                      if not self.is_home(Actions.get_successor(position, move))]
-                    moving = guarding_moves or moving
+            if not actor.is_pacman:
+                ghosts.append((node, actor.scared_timer))
+            elif node in maze.gate_pair and actor.scared_timer <= 1:
+                #an invader on one of our crossings could step back and eat us there
+                crossings.add(maze.gate_pair[node])
+        return ghosts, crossings
 
-                #measure how far this move would leave the other player from us
-                def distance_after_move(move):
-                    destination = Actions.get_successor(position, move)
-                    return self.get_maze_distance(destination, ours.get_position())
+    #shortest routes with a tactical first step and soft danger beyond it
+    #returns costs[cell] = cost to get there and first[cell] = the first move of that route
+    def routes(self, pos, moves, ghosts, crossings, capsules, carrying, direction):
+        maze = self.team.maze
+        #danger[cell]: extra cost for cells of the enemy half close to a ghost (that is not too scared)
+        danger = [0.0] * len(maze.cells)
+        for ghost, timer in ghosts:
+            if timer > 12:
+                continue
+            distances = maze.dist[ghost]
+            for cell in maze.halves[False]:
+                #when the ghost can be there (and not scared anymore)
+                eta = max(distances[cell], timer - 1)
+                danger[cell] = max(danger[cell], 1.8 * max(0, 6 - eta))
+        for cell in crossings:
+            danger[cell] += 5
 
-                if chasing:
-                    step = min(moving, key=distance_after_move)
+        costs = [float("inf")] * len(maze.cells)
+        first = [None] * len(maze.cells)
+        queue = []
+        #the first step is checked more carefully than the rest of the route
+        for action, cell in moves.items():
+            #staying still is not a route
+            if cell == pos:
+                continue
+            #small cost for turning around
+            cost = 1.0
+            if action == Directions.REVERSE[direction]:
+                cost += 0.06
+            #cost for going back to cells we were on recently (avoid going back and forth)
+            cost += 0.8 * max(0, self.recent.count(cell) - 1)
+            if not maze.home[cell] and cell not in capsules:
+                cost += danger[cell]
+                for ghost, timer in ghosts:
+                    distance = maze.dist[ghost][cell]
+                    #walking into the ghost or right next to it
+                    if (distance == 0 and timer == 0) or (distance <= 1 and timer <= 1):
+                        cost += 1000
+                    elif timer <= 1 and distance <= 10:
+                        #the pursuit table says the ghost can force a catch: the faster, the worse
+                        #(and worse if we carry more food)
+                        rank = maze.pursuit[False].rank(ghost, cell, hunter_moves=True)
+                        if rank:
+                            cost += max(0, 28 - rank) * (0.9 + 0.2 * min(5, carrying))
+            costs[cell] = cost
+            first[cell] = action
+            heappush(queue, (cost, cell))
+
+        #dijkstra from the first steps
+        while queue:
+            cost, cell = heappop(queue)
+            #an old entry (we found a cheaper way to this cell later)
+            if cost != costs[cell]:
+                continue
+            # a capsule changes the threat model. replan next turn after taking it
+            if cell in capsules:
+                continue
+            for other in maze.edges[cell]:
+                if other == pos:
+                    continue
+                if other in capsules:
+                    route = cost + 1 + 0
                 else:
-                    step = max(moving, key=distance_after_move)
-            else:
-                #keep moving in the same direction when possible
-                heading = actor.get_direction()
-                step = heading if heading in moving else moving[0]
-            #the next player starts from the board after this move
-            successor = successor.generate_successor(index, step)
-        return successor
-    
-    #start with no reward and count the first simulated round at full weight
-    #play game till roullout depth
-    def rollout(self, state, deadline):
-       
-        value = 0.0
-        discount = 1.0
-        for _ in range(ROLLOUT_DEPTH):
-            if perf_counter() >= deadline:
-                break
-            actions = self.ordered_actions(state)
-            if not actions:
-                break
+                    route = cost + 1 + danger[other]
+                if route < costs[other]:
+                    costs[other] = route
+                    first[other] = first[cell]
+                    heappush(queue, (route, other))
+        return costs, first
 
-            #usually take the best move, with a chance to sample from the top moves
-            action = actions[-1]
+    #attack: eat food, go home when it is time (banking), avoid ghosts
+    def raid(self, state, moves, pos, positions, turns, lead):
+        team = self.team
+        maze = self.team.maze
+        me = state.get_agent_state(self.index)
+        carrying = me.num_carrying
+        food = maze.encode(self.get_food(state).as_list())
+        capsules = maze.encode(self.get_capsules(state))
+        ghosts, crossings = self.threats(state, positions)
 
-            if random.random() < ROLLOUT_RANDOM_CHANCE:
-                action = random.choice(actions[-ROLLOUT_CANDIDATES:])
-
-            successor = self.simulate_round(state, action)
-            value += discount * self.get_reward(state, action, successor)
-            state = successor
-
-            #count later rewards less each time we advance a round(as always discount actions that are further)
-            discount *= self.gamma
-
-
-        if LEAF_HEURISTIC_WEIGHT == 0 or terminal(state):
-            return value
-        
-        #use the highest heuristic score to estimate the value left on the board
-        best_estimate = None
-        for action in state.get_legal_actions(self.index):
-            estimate = self.heuristic(state, action, at_cutoff=True)
-
-            if best_estimate is None or estimate > best_estimate:
-                best_estimate = estimate
-        if best_estimate is None:
-            best_estimate = 0
-        return value + discount * LEAF_HEURISTIC_WEIGHT * best_estimate
-    #MAIN FUNCTION, chooses the move
-    def choose_action(self, state):
-        deadline = perf_counter() + self.mcts_time_budget
-        invaders = self.invaders(state)
-        self.quiet_turns = 0 if invaders else self.quiet_turns + 1
-        role = self.determine_role(state, invaders)
-        if role != self.role:
-            self.role = role
-            weights = ATTACK_WEIGHTS if role == 'attack' else DEFENSE_WEIGHTS
-            self.weights = Counter(weights)
-            self.attack_entry = None
-
-        #only update our targets from the real board, the search just uses them
-        if self.role == 'attack':
-            self.update_attack_entry(state)
+        if maze.home[pos]:
+            #back home, the food got banked
+            self.banking = False
         else:
-            self.update_defense_targets(state, invaders)
-        self.food_cache = {}
-        try:
-            return self.search(state, deadline)
-        finally:
-            self.food_cache = None
+            exit_steps = maze.escape[pos]
+            #how soon the closest ghost can reach us
+            threat = FAR
+            for ghost, timer in ghosts:
+                threat = min(threat, max(maze.dist[ghost][pos], timer - 1))
+            #how much food we carry before going home (more if home is far)
+            limit = 5 + min(4, exit_steps // 4)
+            #no ghost around and an enemy is attacking (so only one defends): we can carry more
+            enemy_attacking = False
+            for enemy in team.enemies:
+                if state.get_agent_state(enemy).is_pacman:
+                    enemy_attacking = True
+            if threat >= 8 and enemy_attacking:
+                limit += 4
+            #reasons to go home with the food
+            if carrying:
+                go_home = (carrying >= limit
+                           or (threat <= 5 and carrying >= 2)
+                           or threat <= 2
+                           or not food
+                           or team.last_bank + carrying >= team.goal
+                           or turns <= exit_steps + 8
+                           or (lead > 0 and turns <= 50))
+            else:
+                go_home = False
+            #once we start banking we keep banking until we are home. if we are winning at the very end
+            #we also go home
+            self.banking = self.banking or go_home or (lead > 0 and turns <= 40)
+            if self.banking:
+                #if one move takes us home take it
+                for action, node in moves.items():
+                    if maze.home[node]:
+                        return action
 
-    def search(self, state, deadline):
-        actions = self.ordered_actions(state)
-        if not actions:
+        costs, first = self.routes(pos, moves, ghosts, crossings, capsules, carrying,
+                                   me.configuration.direction)
+        #where we want to go: home (crossings) and capsules when banking, otherwise food and capsules
+        if self.banking or not (food or capsules):
+            targets = set(maze.gates[True]) | capsules
+        else:
+            targets = food | capsules
+        previous = team.targets.get(self.index)
+        teammate_target = team.targets.get(self.mate)
+        teammate_pos = positions[self.mate]
+        #how long the enemy ghosts stay scared (the shortest one)
+        power_timer = min((state.get_agent_state(i).scared_timer for i in team.enemies), default=0)
+
+        #how good a target is (lower is better): the route cost plus some bonuses and penalties
+        def value(node):
+            cost = costs[node]
+            if node in capsules:
+                #a capsule is worth more if ghosts are around and they are not scared already
+                if ghosts and power_timer <= 8:
+                    return cost - 9
+                return cost - 1.5
+            if node not in food or self.banking:
+                return cost
+            distance = maze.full_dist[pos][node]
+            #food with more food around it is better
+            nearby = 0
+            for other in maze.food_near.get(node, ()):
+                if other in food:
+                    nearby += 1
+            cost -= min(nearby, 6) * 0.55
+            #food far from our half is worse (more if we already carry food)
+            if not carrying:
+                cost += 0.1 * maze.escape[node]
+            else:
+                cost += 0.23 * maze.escape[node]
+            #we would not make it home before the game ends
+            if maze.escape[node] + distance >= turns:
+                cost += 40
+            #keep going for the same food as last turn
+            if previous == node:
+                cost -= 1.6
+            #dont go for food right next to what the teammate is going for
+            if teammate_target is not None and (not maze.home[teammate_pos] or teammate_target in food):
+                cost += max(0, 5 - maze.dist[node][teammate_target])
+            return cost
+
+        #targets we can reach
+        available = []
+        for node in targets:
+            if first[node] is not None:
+                available.append(node)
+        if not available:
             return Directions.STOP
-        #save the best heuristic move in case we can't try every root move in time
-        fallback = actions[-1]
-        if RANDOM_EXPANSION:
-
-            random.shuffle(actions)
-        root = SearchNode(state, actions)
-
-        for _ in range(SEARCH_ITERATIONS):
-
-            if perf_counter() >= deadline:
-                break
-            path = [root]
-            node = root
-            #follow UCT until we find an untried move or reach the depth limit.
-            while not node.untried and node.children and len(path) <= SEARCH_DEPTH:
-                parent_visits = node.visits
-
-                def exploration_score(child):
-                    return child.uct(parent_visits)
-
-                node = max(node.children, key=exploration_score)
-                path.append(node)
-
-            #try one new move and add its resulting board to the tree.
-            if node.untried and len(path) <= SEARCH_DEPTH:
-                action = node.untried.pop()
-                successor = self.simulate_round(node.state, action)
-                reward = self.get_reward(node.state, action, successor)
-                
-                #the expansion setting decides wether we shuffle the child's moves.
-                child_actions = self.ordered_actions(successor, random_order=RANDOM_EXPANSION)
-                child = SearchNode(successor, child_actions, action, reward)
-                node.children.append(child)
-                path.append(child)
-                node = child
-            value = self.rollout(node.state, deadline)
-            #work backward so each node can add its own reward to the later rewards.
-            for visited in reversed(path):
-
-                value = visited.reward + self.gamma * value
-                visited.total += value
-                visited.visits += 1
-
-        if not root.children:
-            return fallback
-
-        def visit_priority(child):
-            #use average return to break ties in visit count
-            av_ret = child.total / child.visits
-            return child.visits, av_ret
-
-     
-        return max(root.children, key=visit_priority).action
-
-def scaled_distance(distance):
-    #make it so one step change th score more when agent is close to its goal
-    # like for example distance 20 returns  2/3 but 21 returns 21/31 which is very close to 2/3,
-    #instead 1 is 1/11 while 2 is 2/12 which is a bigger distance
-    return distance / (distance + 10)
-
-
-def terminal(state):
-    # stop simulating when the game ends or the clock runs out
-    return state.is_over() or state.data.timeleft <= 0
+        #best target (ties: the smallest cell number)
+        target = min(available, key=lambda node: (value(node), node))
+        team.targets[self.index] = target
+        action = first[target]
+        #dont cross into the enemy half if the only way is walking into a ghost
+        if maze.home[pos] and not maze.home[moves[action]] and costs[target] >= 1000:
+            return Directions.STOP
+        return action
