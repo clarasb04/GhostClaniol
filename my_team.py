@@ -1,6 +1,6 @@
-#DeepClaniol: our team for the pacman capture the flag contest.
+# Our team for the pacman capture the flag contest.
 #
-#how each of our 2 agents picks a move every turn:
+# how each of our 2 agents picks a move every turn:
 # features: we turn the game state into numbers the network understands:
 #    - 10 probability distributions over the entire board: walls, our half, food we defend, food we can eat, capsules we defend,
 #      capsules we can eat, this agent, the teammate, and where enemy A and enemy B probably are
@@ -22,11 +22,16 @@
 #    every position of our pacman and an enemy ghost if the ghost can force a catch. if the network's
 #    move walks into a forced catch by a ghost we can see and another move is safe, we play the safe
 #    move with the best score instead
+
+#  Loop breaker: if the game is tied or lost, almost over, and nothing has happened for a long time while one of our agents
+#    just walks back and forth next to the border, we send it across the border through a different entrance
+#    (before the escape check, so the escape table can still veto it)
 #
 #everything is computed as if we were the red team (home on the left). if we are blue we rotate the
 #board 180 degrees and rotate the move back at the end, this way the network only had to learn one side
 #the trained weights of the network are stored at the end of this file 
 #
+
 
 
 import base64
@@ -43,21 +48,22 @@ ACTION_INDEX = {'North': 0, 'South': 1, 'East': 2, 'West': 3, 'Stop': 4}
 STOP = 4
 NUM_ACTIONS = 5
 
-# how much each move changes (x, y)
 ACTION_STEPS = ((0, 1), (0, -1), (1, 0), (-1, 0), (0, 0))
 
 # move number after rotating the board 180 degrees (blue team)
 ROTATED_ACTION = (1, 0, 3, 2, 4)
 
+
+
 # RULES GAME
-#enemy visible if closer than this (manhattan distance) to one of our agents 
+# enemy visible if closer than this (manhattan distance) to one of our agents 
 SIGHT_RANGE = 5
-# the noisy distance we get is the real manhattan distance +- up to 6
+# The noisy distance we get is the real manhattan distance +- up to 6
 SONAR_NOISE = 6
 # moves a ghost stays scared after a capsule is eaten
 SCARED_TIME = 40
 
-# distances are divided by this (so the numbers are more or less 0 to 1, better for the network)
+# Distances are divided by this (so the numbers are more or less 0 to 1, better for the network)
 DISTANCE_SCALE = 40.0
 
 # small chance that an enemy we dont see got eaten and is back at its start (used by the tracker)
@@ -69,25 +75,26 @@ IMAGE_HEIGHT = 18
 
 #10 board images we give the network
 
-# images 0-1 never change during the game, 0 walls and 1 our half map
+# Images 0-1 never change during the game, 0 walls and 1 our half map
 NUM_MAZE_IMAGES = 2
-# images 2-7 are 0/1 images of where things are, 
+# Images 2-7 are 0/1 images of where things are, 
 NUM_PIECE_IMAGES = 6
 # images 8-9 are the probability maps of the enemies
 NUM_BELIEF_IMAGES = 2
 NUM_IMAGES = NUM_MAZE_IMAGES + NUM_PIECE_IMAGES + NUM_BELIEF_IMAGES #total 
 
-#see FeatureEncoder.encode, 22 numbers about the whole game
+# see FeatureEncoder.encode, 22 numbers about the whole game
 NUM_GAME_NUMBERS = 22
 #see FeatureEncoder.encode, 17 numbers about each move
 NUM_MOVE_NUMBERS = 17
 
 
-#turn an engine grid (walls, food) into a numpy array of True/False indexed [x, y]
+#Turn an engine grid (walls, food) into a numpy array of True/False indexed [x, y]
 def grid_to_array(grid):
-    #the engine Grid keeps its values in .data
+    # The engine Grid keeps its values in .data
     if hasattr(grid, 'data'):
         return np.array(grid.data, dtype=bool)
+
     return np.asarray(grid, dtype=bool)
 
 
@@ -97,14 +104,14 @@ def grid_to_array(grid):
 # these numbers instead of (x, y) bc then distances and neighbours are just a lookup in a table
 class MazeInfo(object):
     def __init__(self, walls, is_red, distancer):
-        #True where there is a wall, indexed [x, y]
+        # True where there is a wall, indexed [x, y]
         real_walls = grid_to_array(walls)
         width, height = real_walls.shape
         self.width = width
         self.height = height
         self.is_red = bool(is_red)
 
-        #if we are blue rotate 180 degrees so our home is always on the left (this helps bc the nn would have to learn a lot more if not, simplifies it)
+        #If we are blue rotate 180 degrees so our home is always on the left (this helps bc the nn would have to learn a lot more if not, simplifies it)
         if is_red:
             self.walls = real_walls
         else:
@@ -119,8 +126,9 @@ class MazeInfo(object):
             blue_columns = ~red_columns
             self.own_column = blue_columns[::-1]
 
-        #number all the free squares: go column by column and inside each column from bottom to top
-        #first free square we find is cell 0, the next one cell 1, ...
+
+        # number all the free squares: go column by column and inside each column from bottom to top
+        # first free square we find is cell 0, the next one cell 1, etc...
         free_squares = []
         for x in range(width): #col
             for y in range(height): #row
@@ -131,43 +139,49 @@ class MazeInfo(object):
         self.cells = np.array(free_squares, dtype=np.int32)
         self.num_cells = len(self.cells)
 
-        # cell_index[x,y]=number of the cell, -1 if wall
+        # Cell_index[x,y]=number of the cell, -1 if wall
         self.cell_index = -np.ones((width, height), dtype=np.int32)
         self.cell_index[self.cells[:, 0], self.cells[:, 1]] = np.arange(self.num_cells, dtype=np.int32)
 
-        #neighbour[cell,action]=cell we get to with that move, -1 if the move goes into a wall
+        #Neighbour[cell,action]=cell we get to with that move, -1 if the move goes into a wall
         self.neighbour = -np.ones((self.num_cells, NUM_ACTIONS), dtype=np.int32)
 
         for action in range(NUM_ACTIONS):
 
             dx, dy = ACTION_STEPS[action]
-            #move all the cells at the same time
+
+            # move all the cells at the same time
             new_x = self.cells[:, 0] + dx
             new_y = self.cells[:, 1] + dy
+
             # dont look outside the board
             inside = (new_x >= 0) & (new_x < width) & (new_y >= 0) & (new_y < height)
             target = -np.ones(self.num_cells, dtype=np.int32)
-            #a wall has cell_index -1 so moving into a wall also gives -1
+
+            # a wall has cell_index -1 so moving into a wall also gives -1
             target[inside] = self.cell_index[new_x[inside], new_y[inside]]
             self.neighbour[:, action] = target
 
         #own_side[cell]=True if cell is on our half
         self.own_side = self.own_column[self.cells[:, 0]]
 
-        # distance[a, b] =length shortest path between cells a and b
+        # Distance[a, b] =length shortest path between cells a and b
         self.distance = self.copy_engine_distances(distancer)
+
 
         #border cells (the places where we cross)
         border = []
         for cell in range(self.num_cells):
             if not self.own_side[cell]:
                 continue
+
             #only real moves, not stop
             for action in range(4):
                 next_cell = self.neighbour[cell, action]
                 if next_cell >= 0 and not self.own_side[next_cell]: #neighbor is on the other half
                     border.append(cell)
                     break
+
         self.border_cells = np.array(border, dtype=np.int32)
 
         #distance_home[cell]=steps to the closest border cell (0 if in our half)
@@ -179,25 +193,29 @@ class MazeInfo(object):
 
         self.compute_dead_ends()
 
+
         #how we think an enemy we dont see moves: it picks one of its legal moves (stop included)
         #with the same probability. motion[a, b]=probability of going from cell a to cell b in 1 move
         self.motion = np.zeros((self.num_cells, self.num_cells), dtype=np.float64)
         for cell in range(self.num_cells):
-            #all the cells we can reach from here (stop included)
+            # all the cells we can reach from here (stop included)
             targets = []
             for action in range(NUM_ACTIONS):
                 if self.neighbour[cell, action] >= 0:
                     targets.append(self.neighbour[cell, action]) #where we can go
+
             for target in targets:
                 self.motion[cell, target] += 1.0 / len(targets) #probability of going to that cell
 
         # images that never change: walls and our half
         self.maze_images = np.zeros((NUM_MAZE_IMAGES, width, height), dtype=np.float32)
         self.maze_images[0] = self.walls
-        #our half: 1 in every square of our columns
+
+        #Our half: 1 in every square of our columns
         self.maze_images[1] = self.own_column[:, None] * np.ones((1, height), dtype=np.float32)
 
-    #copy the maze distances the engine computed (self.distancer of the agent) into our table
+
+    # copy the maze distances the engine computed (self.distancer of the agent) into our table
     # engine works with real positions, so  turn each cell back into its real position first
     def copy_engine_distances(self, distancer):
         real_positions = []
@@ -207,32 +225,37 @@ class MazeInfo(object):
                 real_positions.append((int(x), int(y)))
             else: #we need to rotate the cells, blue case
                 real_positions.append((self.width - 1 - int(x), self.height - 1 - int(y)))
+
         distance = np.zeros((self.num_cells, self.num_cells), dtype=np.int16) #init 0
         for a in range(self.num_cells):
             for b in range(self.num_cells):
                 distance[a, b] = distancer.get_distance(real_positions[a], real_positions[b]) #engine computed dist
+
         return distance
 
-    #we need ot find corridors and pockets that only have one way out
-    #we keep removing the cells that have at most 1 neighbour left what is left is the core of the maze (all the cells that are part of a loop)
-    #removed cell:
+
+    # we need ot find corridors and pockets that only have one way out
+    # we keep removing the cells that have at most 1 neighbour left what is left is the core of the maze (all the cells that are part of a loop)
+    # removed cell:
     #   dead_end_depth[cell]=distance to the closest core cell (how deep it is inside the dead end)
     #   dead_end_exit[cell]=that core cell (the only way out)
-    #core cells have depth 0 and are their own exit
+    # core cells have depth 0 and are their own exit
     def compute_dead_ends(self):
 
         num_neighbours=(self.neighbour[:, :4] >= 0).sum(axis=1)
         removed= np.zeros(self.num_cells, dtype=bool)
-        #remove, start with ends of the corridors (0 or 1 neighbours)
+
+        # Remove, start with ends of the corridors (0 or 1 neighbours)
         queue = deque(int(cell) for cell in np.where(num_neighbours <= 1)[0])
         while queue:
             cell = queue.popleft() #first one
             if removed[cell]:
                 continue
+
             removed[cell] = True  #remove
             for neighbour in self.neighbour[cell, :4]:
                 if neighbour >= 0 and not removed[neighbour]:
-                    #neighbour lost one neighbour, if it now has 1 or less it is also part of the dead end
+                    # neighbour lost one neighbour, if it now has 1 or less it is also part of the dead end
                     num_neighbours[neighbour] -= 1
                     if num_neighbours[neighbour] <= 1:
                         queue.append(int(neighbour))
@@ -240,7 +263,8 @@ class MazeInfo(object):
         core = np.where(~removed)[0]
         self.dead_end_depth = np.zeros(self.num_cells, dtype=np.float32)
         self.dead_end_exit = np.arange(self.num_cells, dtype=np.int32)
-        #if everything got removed or nothing did, there is nothing to do
+
+        # If everything got removed or nothing did, there is nothing to do
         if len(core) > 0 and removed.any():
             distance_to_core = self.distance[:, core]
             self.dead_end_depth = np.where(removed, distance_to_core.min(axis=1), 0).astype(np.float32) #istance to the closest core cell
@@ -250,44 +274,54 @@ class MazeInfo(object):
 
     # ENGINE VIEW TO OUR VIEW (RED ONE)
 
-    #engine position (x, y) -> our (x, y)
+
+    # engine position (x, y) -> our (x, y)
     def canonical_xy(self, position):
         #positions come as floats, so round them
         x = int(position[0] + 0.5)
         y = int(position[1] + 0.5)
         if self.is_red:
             return x, y
+
         return self.width - 1 - x, self.height - 1 - y #blue case
+
 
     #engine position x, y to cell number
     def cell_of(self, position):
         x, y = self.canonical_xy(position)
         return int(self.cell_index[x, y])
 
-    #engine move name to our move number
+
+    # engine move name to our move number
     def canonical_action(self, action_name):
         action = ACTION_INDEX[action_name]
         if self.is_red:
             return action
+
         return ROTATED_ACTION[action] #blue case
+
 
     # our move number to engine move name
     def engine_action(self, action):
         if self.is_red:
             return ACTIONS[action]
+
         return ACTIONS[ROTATED_ACTION[action]] #blue cse
 
-    #manhattan distance from an engine position to every cell, used for what we can see and the sonar
+
+    #Manhattan distance from an engine position to every cell, used for what we can see and the sonar
     # we don't use the one given bc it doesn't do it for every cell, using numpy is much faster
     def manhattan_from(self, position):
         x, y = self.canonical_xy(position)
         return np.abs(self.cells[:, 0] - x) + np.abs(self.cells[:, 1] - y)
 
 
+
 # OPPONENT TRACKER
 
-#for each enemy, the probability that it is on each cell. both our agents share it
-#every time one of our agents has to move we update it with everything the game tells us:
+
+# for each enemy, the probability that it is on each cell. both our agents share it
+# every time one of our agents has to move we update it with everything the game tells us:
 #   if we see an enemy we know exactly where it is, prob 1 its cell
 #   an enemy we dont see is NOT close to any of our agents
 #   the noisy sonar distance from the agent that is moving now (error of +-6)
@@ -302,17 +336,22 @@ class OpponentTracker(object):
         self.team = list(team)
         self.opponents = list(opponents)
         self.game_length = game_length
-        #enemy start cell
+
+        #Enemy start cell
         self.start_cell = {}
-        #enemy index: probof each cell
+
+        # enemy index: probof each cell
         self.probability = {}
+
         # enemy index: did we see it last update?
         self.visible = {}
+
         #enemy index:food it was carrying last update
         self.previous_carrying = {}
 
         for opponent in self.opponents: #for each enemic
             self.start_cell[opponent] = start_cells[opponent]
+
             #at the start of the game every enemy is at its start cell for sure
             probability = np.zeros(maze.num_cells)
             probability[start_cells[opponent]] = 1.0
@@ -320,62 +359,80 @@ class OpponentTracker(object):
             self.visible[opponent] = False
             self.previous_carrying[opponent] = 0
 
-        #index of the agent that made the first move of the game
+        #Index of the agent that made the first move of the game
         self.first_mover = None
+
         #how many moves of the game we already took into account
         self.moves_seen = 0
         self.previous_defended_food = None
         self.previous_defended_capsules = None
 
+
     #eenemy moves and we didnt see, so we spread its probability over the moves it could make
     def random_step(self, opponent):
         start = self.start_cell[opponent]
-        #small chance it got eaten before and went back to its start (before step)
+
+        # small chance it got eaten before and went back to its start (before step)
         probability = self.probability[opponent] * (1.0 - RESPAWN_PROBABILITY)
         probability[start] += RESPAWN_PROBABILITY
-        #the step : multiply by the motion matrix,  prob of being in cell b before the step * prob of going from b to a
+
+        # the step : multiply by the motion matrix,  prob of being in cell b before the step * prob of going from b to a
         probability = probability.dot(self.maze.motion)
-        #eaten during this move (after step)
+
+        # Eaten during this move (after step)
         probability *= (1.0 - RESPAWN_PROBABILITY)
         probability[start] += RESPAWN_PROBABILITY
         self.probability[opponent] = probability
 
+
     def update(self, state, my_index):
         maze = self.maze
 
-        #WHICH ENEMIES MOVED
+
+        # WHICH ENEMIES MOVED
         # which enemies moved since our last move? the engine counts the moves left down by 1 every move
-        #and the agents always move in the same order (0-1-2-3-0-...)
+        # and the agents always move in the same order (0-1-2-3-0-...)
         moves_made = self.game_length-state.data.timeleft
-        #  first time we can work out who started the game
+
+        #  First time we can work out who started the game
         if self.first_mover is None:
             self.first_mover = (my_index - moves_made) % 4
+
         movers = []
-        #go through all the moves we havent processed yet
+
+        # Go through all the moves we havent processed yet
         for move_number in range(self.moves_seen, moves_made):
             mover = (self.first_mover + move_number) % 4
-            #only enemies are in the probability dict, our own moves are skipped
+
+            # only enemies are in the probability dict, our own moves are skipped
             if mover in self.probability:
                 self.random_step(mover)
                 movers.append(mover)
+
         self.moves_seen = moves_made
 
-        #FOOD AND CAPSULES our half now (compare them to last time)
+
+        # FOOD AND CAPSULES our half now (compare them to last time)
         food = grid_to_array(state.data.food)
         if not maze.is_red: #blue case
             food = food[::-1, ::-1]
+
+
+
         food_on_cells = food[maze.cells[:, 0], maze.cells[:, 1]]
         defended_food = food_on_cells & maze.own_side #our food
         defended_capsules = set() 
         for capsule in state.data.capsules:
             cell = maze.cell_of(capsule)
             if maze.own_side[cell]:
+          
                 defended_capsules.add(cell)
 
-        #cells where our food or a capsule disappeared since last time
+        #Cells where our food or a capsule disappeared since last time
         eaten_cells = []
         food_reappeared = False
-        #the first update there is nothing to compare to
+
+        # The first update there is nothing to compare to
         if self.previous_defended_food is not None:
             eaten_cells = list(np.where(self.previous_defended_food & ~defended_food)[0])
 
@@ -383,10 +440,13 @@ class OpponentTracker(object):
 
                 if cell not in defended_capsules:
                     eaten_cells.append(cell)
-            # food only appears when a pacman carrying food is eaten (it drops it)
+
+            # Food only appears when a pacman carrying food is eaten (it drops it)
             food_reappeared = bool((defended_food & ~self.previous_defended_food).any())
+
         self.previous_defended_food = defended_food
         self.previous_defended_capsules = defended_capsules
+
 
         #CELLS THAT ONE OF OUR AGENTS CAN SEE RIGHT NOW
         seen_cells = np.zeros(maze.num_cells, dtype=bool)
@@ -394,7 +454,9 @@ class OpponentTracker(object):
             position = state.get_agent_position(teammate)
             if position is not None:
                 seen_cells |= maze.manhattan_from(position) <= SIGHT_RANGE
+
         my_manhattan = maze.manhattan_from(state.get_agent_position(my_index))
+
         #noisy distances to every agent (measured from the agent that is moving now)
         sonar = state.get_agent_distances()
 
@@ -402,21 +464,24 @@ class OpponentTracker(object):
             agent_state = state.data.agent_states[opponent]
             position = state.get_agent_position(opponent)
             carrying = agent_state.num_carrying
-            #dead?it got eaten if food came back, it was carrying food before, now it carries none and its a ghost again
+
+            # Dead?it got eaten if food came back, it was carrying food before, now it carries none and its a ghost again
             was_eaten = (food_reappeared and self.previous_carrying[opponent] > 0 and carrying == 0
                          and not agent_state.is_pacman)
+
             self.previous_carrying[opponent] = carrying
 
-            #if we see it we know exactly where it is
+            # If we see it we know exactly where it is
             if position is not None:
                 probability = np.zeros(maze.num_cells)
                 probability[maze.cell_of(position)] = 1.0
                 self.probability[opponent] = probability
                 self.visible[opponent] = True
                 continue
+
             self.visible[opponent] = False
 
-            #possible[cell]=True if cell agrees with what we see: we cant see it, its on the right half
+            #Possible[cell]=True if cell agrees with what we see: we cant see it, its on the right half
             #pacman in our half, ghost in their half and its close  to the sonar distance, can no be mora than 6
             possible = (~seen_cells) & (maze.own_side == bool(agent_state.is_pacman))
             if sonar is not None and len(sonar) > opponent and sonar[opponent] is not None:
@@ -424,22 +489,24 @@ class OpponentTracker(object):
 
             probability = self.probability[opponent]
             if was_eaten:
-                #it got eaten during our teammates move so its at its start cell, and if it moved after that it could also be one step away
+                # it got eaten during our teammates move so its at its start cell, and if it moved after that it could also be one step away
                 probability = np.zeros(maze.num_cells)
                 probability[self.start_cell[opponent]] = 1.0
                 if opponent in movers:
                     probability = probability + probability.dot(maze.motion)
             elif opponent in movers and len(movers) == 1: 
-                # it was the only enemy that moved: if exactly one possible cell lost its food/capsule then the enemy is there
+                # It was the only enemy that moved: if exactly one possible cell lost its food/capsule then the enemy is there
                 eaten_here = []
                 for cell in eaten_cells:
                     if possible[cell]:
                         eaten_here.append(cell)
+
                 if len(eaten_here) == 1:
                     probability = np.zeros(maze.num_cells)
                     probability[eaten_here[0]] = 1.0
 
-            #remove the impossible cells and make it sum to 1 again
+
+            #Remove the impossible cells and make it sum to 1 again
             probability = probability * possible
             total = probability.sum() 
             if total <= 0:
@@ -448,17 +515,20 @@ class OpponentTracker(object):
                 probability = possible.astype(np.float64)
                 probability[self.start_cell[opponent]] *= 10.0 #if dead without seen, it is more likely to be at its start cell
                 total = probability.sum()
+
                 # still nothing, just any cell on the right half
                 if total <= 0:
                     probability = (maze.own_side == bool(agent_state.is_pacman)).astype(np.float64)
                     total = max(probability.sum(), 1.0)
+
             self.probability[opponent] = probability / total             #normalize
 
-#FEATURES (game state -> numbers for the network)
+# FEATURES (game state -> numbers for the network)
 
-#probabilities have to be values from 0 to 255 for the network images
-#the square root makes small probabilities easier to see. the network was trained with these rounded
-#values so we have to round exactly the same way
+
+# probabilities have to be values from 0 to 255 for the network images
+# the square root makes small probabilities easier to see. the network was trained with these rounded
+# values so we have to round exactly the same way
 def belief_to_image_values(probability):
     return np.round(255.0 * np.sqrt(np.clip(probability, 0.0, 1.0))).astype(np.uint8)
 
@@ -466,78 +536,98 @@ def belief_to_image_values(probability):
 #the input of the network for one turn (red case )
 class Features(object):
     def __init__(self):
-        #(6, width, height) True/False: food, capsules, this agent, teammate
+        # (6, width, height) True/False: food, capsules, this agent, teammate
         self.piece_images = None
+
         # (2, width, height) 0-255: probability maps of the 2 enemies
         self.belief_images = None
+
         #(22,) numbers about the whole game
         self.game_numbers = None
+
         #(5, 17) numbers about each move, one row per move
         self.move_numbers = None
-        #(5,) True if the move is legal
+
+        # (5,) True if the move is legal
         self.legal = None
+
         # (x, y) of this agent
         self.my_xy = None
-        #(5, 2) the (x, y) each move takes us to (illegal moves stay in place)
+
+        # (5, 2) the (x, y) each move takes us to (illegal moves stay in place)
         self.destination_xy = None
 
 
-#has the maze info and the opponent tracker of our team, and makes the features every move
+# has the maze info and the opponent tracker of our team, and makes the features every move
 class FeatureEncoder(object):
     def __init__(self, initial_state, team, is_red, distancer):
         self.is_red = bool(is_red)
         self.maze = MazeInfo(initial_state.data.layout.walls, is_red, distancer)
         self.team = sorted(team) #we need to know which of our 2 agents is the first and which is the second
         num_agents = initial_state.get_num_agents()
+
         #the enemies are the agents that are not in our team
         self.opponents = []
         for index in range(num_agents):
             if index not in self.team:
                 self.opponents.append(index)
+
         #moves in the whole game (all agents together), the engine counts it down in timeleft
         self.game_length = int(initial_state.data.timeleft)
         start_cells = {}
         for index in range(num_agents):
             start_cells[index] = self.maze.cell_of(initial_state.get_initial_agent_position(index))
+
         self.tracker = OpponentTracker(self.maze, self.team, self.opponents, start_cells, self.game_length)
+
         #food on each side at the start (to give the network how much food is left as a fraction)
         total_food = float(grid_to_array(initial_state.data.layout.food).sum())
         self.half_food = max(total_food / 2.0, 1.0)
+
 
     def encode(self, state, my_index):
         maze = self.maze
         distance = maze.distance
         cells = maze.cells
-        #first update where we think the enemies are
+
+
+        # First update where we think the enemies are
         self.tracker.update(state, my_index)
 
         if my_index == self.team[0]:
             mate_index = self.team[1]
         else:
             mate_index = self.team[0]
+
         opponent_a, opponent_b = self.opponents
 
-        # --- board images 2-7 (where things are) --------------------------------------------------
+
+        # BOARD IMG 2-7 WHERE THINGS ARE
         food = grid_to_array(state.data.food)
         if not maze.is_red:
             food = food[::-1, ::-1]
+
         own_half = maze.own_column[:, None]
         pieces = np.zeros((NUM_PIECE_IMAGES, maze.width, maze.height), dtype=bool)
+
         #food we defend
         pieces[0] = food & own_half
+
         # food we can eat
         pieces[1] = food & ~own_half
+
         #we also keep the cells of the capsules we can eat for the move numbers later
         attack_capsule_cells = []
         for capsule in state.data.capsules:
             x, y = maze.canonical_xy(capsule)
             if maze.own_column[x]:
-                #capsule we defend
+                # capsule we defend
                 pieces[2, x, y] = True
             else:
                 #capsule we can eat
                 pieces[3, x, y] = True
                 attack_capsule_cells.append(int(maze.cell_index[x, y]))
+
         attack_capsule_cells = np.array(attack_capsule_cells, dtype=np.int32)
         my_state = state.data.agent_states[my_index]
         mate_state = state.data.agent_states[mate_index]
@@ -546,35 +636,41 @@ class FeatureEncoder(object):
         pieces[4][my_xy] = True
         pieces[5][mate_xy] = True
 
-        # --- board images 8-9 (probability maps of the enemies) -----------------------------------
+
+        # IMG 8-9 (probability maps of the enemies) 
         beliefs = np.zeros((NUM_BELIEF_IMAGES, maze.width, maze.height), dtype=np.uint8)
         beliefs[0][cells[:, 0], cells[:, 1]] = belief_to_image_values(self.tracker.probability[opponent_a])
         beliefs[1][cells[:, 0], cells[:, 1]] = belief_to_image_values(self.tracker.probability[opponent_b])
 
-        # --- 22 numbers about the whole game ------------------------------------------------------
-        #the engine score is from red's point of view, so for blue we flip it
+
+        # 22 NUMBERS ABOUT THE WHOLE GAME 
+        # the engine score is from red's point of view, so for blue we flip it
         if self.is_red:
             score_sign = 1.0
         else:
             score_sign = -1.0
+
+
         my_cell = int(maze.cell_index[my_xy])
         mate_cell = int(maze.cell_index[mate_xy])
         state_a = state.data.agent_states[opponent_a]
         state_b = state.data.agent_states[opponent_b]
         food_to_eat = pieces[1].sum()
         food_to_defend = pieces[0].sum()
-        #every number is divided by something so they are all more or less between 0 and 1
+
+
+        # every number is divided by something so they are all more or less between 0 and 1
         game_numbers = np.array([
             #how much we are winning by
             score_sign * state.data.score / 20.0,
-            #time left
+            # time left
             state.data.timeleft / float(self.game_length),
-            #food carried by me, my teammate, enemy A and enemy B
+            #Food carried by the pavman, the teammate, enemy A and enemy B
             my_state.num_carrying / 10.0,
             mate_state.num_carrying / 10.0,
             state_a.num_carrying / 10.0,
             state_b.num_carrying / 10.0,
-            # time left being scared for me, my teammate, enemy A and enemy B
+            # Time left being scared for me, my teammate, enemy A and enemy B
             my_state.scared_timer / float(SCARED_TIME),
             mate_state.scared_timer / float(SCARED_TIME),
             state_a.scared_timer / float(SCARED_TIME),
@@ -582,7 +678,7 @@ class FeatureEncoder(object):
             #am I our first agent or our second agent? (so the two can play differently)
             1.0 if my_index == self.team[0] else 0.0,
             1.0 if my_index == self.team[1] else 0.0,
-            #is a pacman: me, my teammate, enemy A, enemy B
+            # is a pacman: me, my teammate, enemy A, enemy B
             float(my_state.is_pacman),
             float(mate_state.is_pacman),
             float(state_a.is_pacman),
@@ -590,70 +686,96 @@ class FeatureEncoder(object):
             # can we see enemy A, enemy B
             float(self.tracker.visible[opponent_a]),
             float(self.tracker.visible[opponent_b]),
-            #how much food is left to eat and to defend
+
+
+            # how much food is left to eat and to defend
             food_to_eat / self.half_food,
             food_to_defend / self.half_food,
-            #my distance to our half
+            # My distance to our half
             maze.distance_home[my_cell] / DISTANCE_SCALE,
             # distance to my teammate
             min(distance[my_cell, mate_cell], 200) / DISTANCE_SCALE,
         ], dtype=np.float32)
 
-        # --- 17 numbers about each of the 5 moves -------------------------------------------------
+
+        # 17 NUMBERS ABOUT EACH OF 5 MOVES
+
+        # wich of the 5 moves are legal 
         legal = np.zeros(NUM_ACTIONS, dtype=bool)
         for action_name in state.get_legal_actions(my_index):
             legal[maze.canonical_action(action_name)] = True
+
+        #Cell numbers of the food we can eat
         food_to_eat_cells = np.where(pieces[1][cells[:, 0], cells[:, 1]])[0]
 
-        #distance from a cell to the closest of the targets (DISTANCE_SCALE if there are none)
+        # Distance from a cell to the closest of the targets 
         def distance_to_nearest(targets, cell):
             if len(targets) == 0:
                 return DISTANCE_SCALE
+
             return float(distance[cell, targets].min())
 
-        #enemies we see that can eat us (threats) and that we can eat (prey)
+
+        # enemies we see that can eat us and that we can eat
+        # only the ones we see, the ones we dont see are only in the probability maps (too unsure for this)
         threats = []
         prey = []
         for opponent in (opponent_a, opponent_b):
             if not self.tracker.visible[opponent]:
                 continue
+
+
             opponent_state = state.data.agent_states[opponent]
             opponent_cell = maze.cell_of(opponent_state.get_position())
-            #a ghost that can eat our pacman (not scared, or almost not scared anymore)
+
+            # a ghost that can eat our pacman (not scared, or almost not scared anymore)
+            # (<= 2 and not 0 bc by the time we get there it wont be scared anymore)
             if not opponent_state.is_pacman and opponent_state.scared_timer <= 2:
                 threats.append(opponent_cell)
-            #a pacman can eat us if we are a scared ghost
+
+            # a pacman can eat us if we are a scared ghost
             if opponent_state.is_pacman and my_state.scared_timer > 0:
                 threats.append(opponent_cell)
+
             # a pacman our ghost can eat
             if opponent_state.is_pacman and my_state.scared_timer == 0:
                 prey.append(opponent_cell)
-            #a scared ghost our pacman can eat
+
+            #a scared gost our pacman can eat
             elif not opponent_state.is_pacman and opponent_state.scared_timer > 2:
                 prey.append(opponent_cell)
-        #chance that some enemy is on each cell
+
+        # chance that some enemy is on each cell
         opponent_probability = self.tracker.probability[opponent_a] + self.tracker.probability[opponent_b]
 
         move_numbers = np.zeros((NUM_ACTIONS, NUM_MOVE_NUMBERS), dtype=np.float32)
         destination_xy = np.zeros((NUM_ACTIONS, 2), dtype=np.int32)
+
         #distances from where we are now, to see if each move gets closer or further
         food_distance_now = distance_to_nearest(food_to_eat_cells, my_cell)
         capsule_distance_now = distance_to_nearest(attack_capsule_cells, my_cell)
         home_distance_now = maze.distance_home[my_cell]
         for action in range(NUM_ACTIONS):
+            #The cell this move takes us to (stop, a wall or an illegal move = we stay here)
             destination = int(maze.neighbour[my_cell, action])
             if not legal[action] or destination < 0:
                 destination = my_cell
+
             destination_xy[action] = cells[destination]
-            #illegal moves keep all their numbers at 0 (the network never picks them anyway)
+
+            # Illegal moves keep all their numbers at 0 (the network never picks them anyway)
             if not legal[action]:
                 continue
+
             food_distance = distance_to_nearest(food_to_eat_cells, destination)
             capsule_distance = distance_to_nearest(attack_capsule_cells, destination)
             home_distance = maze.distance_home[destination]
             lands_on_own_half = bool(maze.own_side[destination])
-            #we can get eaten where we land if we are a pacman there or if we are a scared ghost
+
+            # we can get eaten where we land if we are a pacman there or if we are a scared ghost
             can_be_eaten = (not lands_on_own_half) or my_state.scared_timer > 0
+
+            # no threat = as far as possible
             threat_distance = DISTANCE_SCALE
             trapped = 0.0
             if threats and can_be_eaten:
@@ -664,14 +786,17 @@ class FeatureEncoder(object):
                     threat_to_exit = min(float(distance[threat, exit_cell]) for threat in threats)
                     if threat_to_exit <= maze.dead_end_depth[destination] + 1:
                         trapped = 1.0
+
             destination_x, destination_y = cells[destination]
+
+            # the 17 numbers, the order has to be the same as in training
             move_numbers[action] = (
                 #is it stop
                 1.0 if action == STOP else 0.0,
-                #distance to the closest food, and if it gets closer (-1) or further (+1)
+                # distance to the closest food, and if it gets closer (-1) or further (+1)
                 food_distance / DISTANCE_SCALE,
                 np.sign(food_distance - food_distance_now),
-                # same for the closest capsule
+                # Same for the closest capsule
                 capsule_distance / DISTANCE_SCALE,
                 np.sign(capsule_distance - capsule_distance_now),
                 #same for our half
@@ -692,17 +817,20 @@ class FeatureEncoder(object):
                 1.0 if threat_distance <= 1 else 0.0,
                 # do we eat an enemy
                 1.0 if destination in prey else 0.0,
-                #chance that an enemy is where we land
+                #Chance that an enemy is where we land
                 min(float(opponent_probability[destination]), 1.0),
                 #distance to our teammate after the move
                 min(float(distance[mate_cell, destination]), 200.0) / DISTANCE_SCALE,
             )
 
+
+        #Put everything together for the network
         features = Features()
         features.piece_images = pieces
         features.belief_images = beliefs
-        #the training data saved these numbers as 16 bit floats, so we round them the same way here
-        #so the network sees exactly the same values it was trained with
+
+        # the training data saved these numbers as 16 bit floats, so we round them the same way here
+        # so the network sees exactly the same values it was trained with
         features.game_numbers = game_numbers.astype(np.float16).astype(np.float32)
         features.move_numbers = move_numbers.astype(np.float16).astype(np.float32)
         features.legal = legal
@@ -711,74 +839,82 @@ class FeatureEncoder(object):
         return features
 
 
-#copy (C, width, height) images into the top left corner of bigger (C, canvas_width, canvas_height) ones
+# Copy (C, width, height) images into the top left corner of bigger (C, canvas_width, canvas_height) ones
+# the network was trained on 34 x 18 so a smaller maze is put in the corner and the rest filled
 def place_on_canvas(images, canvas_width, canvas_height, fill):
-    #everything outside the maze gets the fill value
+    # everything outside the maze gets the fill value
     canvas = np.full((images.shape[0], canvas_width, canvas_height), fill, dtype=images.dtype)
     canvas[:, :images.shape[1], :images.shape[2]] = images
     return canvas
 
 
-# Neural network 
-#shape of the network (the sizes come from the trained weights):
-#  board images (10 x 34 x 18)
-#    -> convolution 3x3, 10 -> 32 channels, ReLU
-#    -> 5 residual blocks: x = ReLU(x + conv(ReLU(conv(x)))), 32 channels, 3x3
-#    = feature map (32 x 34 x 18): 32 numbers that describe each cell and what is around it
-#  for each move: [feature map on my cell (32), feature map on the cell the move goes to (32),
-#                  average over the maze (32), maximum over the maze (32),
-#                  22 game numbers, 17 numbers about this move]          = 167 numbers
-#    -> fully connected 167 -> 128, ReLU -> 128 -> 64, ReLU -> 64 -> 1   = score of the move
-#  illegal moves get a score of -1e9 so they are never picked
+# Neural network
+#board images (10 x 34 x 18) -> convolution + 5 residual blocks -> 32 numbers for each cell
+#then for each move: those numbers on my cell and on the cell we go to, averages and max over the maze,
+#the 22 game numbers and the 17 move numbers (167 total) -> 128 -> 64 -> 1 = score of the move
+#same weights for every move so it learns what makes a move good, not "north is good".
+#trained with pytorch, here its in numpy bc the contest has no torch
 
+# score of the illegal moves
 ILLEGAL_SCORE = np.float32(-1e9)
 
 
 class PolicyNetwork(object):
-    #weights: {layer name: float32 array}, settings: the sizes of the network (saved when we trained it)
+    #Weights: {layer name: float32 array}, settings: the sizes of the network (saved when we trained it)
     def __init__(self, weights, settings):
         self.weights = weights
+
+        #how many layers of each kind (from NETWORK_SETTINGS at the end)
         self.num_conv_layers = len(settings['conv'])
         self.num_residual_blocks = int(settings['res_blocks'])
-        #hidden layers + the output layer
+
+        # hidden layers + the output layer
         self.num_dense_layers = len(settings['actor_hidden']) + 1
 
-    #3x3 convolution with zero padding (the output has the same width and height as the input)
-    #images (C_in, W, H), kernel (C_out, C_in, 3, 3), bias (C_out,) -> (C_out, W, H)
-    #we do it as one big matrix multiplication: for every cell we put the 3x3 square around it
-    #(for all the input channels) in a column of C_in * 9 numbers, then multiply by the kernel
+
+    # 3x3 convolution with zero padding (same size output), done as one big matrix multiplication:
+    # every cell gets the 3x3 square around it as a column, then we multiply by the kernel
     @staticmethod
     def convolution(images, kernel, bias, relu=True):
         in_channels, width, height = images.shape
         out_channels = kernel.shape[0]
+
         #add a border of zeros so the cells on the edge also have a full 3x3 square
         padded = np.zeros((in_channels, width + 2, height + 2), dtype=np.float32)
         padded[:, 1:width + 1, 1:height + 1] = images
+
         # columns[c, dx, dy, x, y] = input channel c at (x + dx - 1, y + dy - 1)
         columns = np.empty((in_channels, 3, 3, width, height), dtype=np.float32)
         for dx in range(3):
             for dy in range(3):
                 columns[:, dx, dy] = padded[:, dx:dx + width, dy:dy + height]
+
+        #The multiplication: (C_out, C_in * 9) x (C_in * 9, all cells) = (C_out, all cells)
         output = kernel.reshape(out_channels, in_channels * 9).dot(columns.reshape(in_channels * 9, width * height))
         output += bias[:, None]
         if relu:
-            #ReLU: negative numbers become 0
+            # ReLU: negative numbers become 0
             np.maximum(output, 0, out=output)
+
         return output.reshape(out_channels, width, height)
 
-    #score of each of the 5 moves (higher is better)
+
+    #Score of each of the 5 moves (higher is better)
     def move_scores(self, images, maze_mask, features):
         weights = self.weights
+
 
         #map reader: the convolutions over the board images
         feature_map = images.astype(np.float32)
         for layer in range(self.num_conv_layers):
             feature_map = self.convolution(feature_map, weights['conv%d.w' % layer], weights['conv%d.b' % layer])
-        #residual blocks: 2 convolutions and then add what we had before (helps training deeper networks)
+
+        # Residual blocks: 2 convolutions and then add what we had before (helps training deeper networks)
         for block in range(self.num_residual_blocks):
             inner = self.convolution(feature_map, weights['res%d.0.w' % block], weights['res%d.0.b' % block])
             inner = self.convolution(inner, weights['res%d.1.w' % block], weights['res%d.1.b' % block], relu=False)
             feature_map = np.maximum(feature_map + inner, 0)
+
 
         #summaries of the whole maze: average and maximum over the squares inside the maze
         channels = feature_map.shape[0]
@@ -786,6 +922,7 @@ class PolicyNetwork(object):
         masked = feature_map * maze_mask[None]
         average = masked.reshape(channels, -1).sum(axis=1) / num_maze_squares
         maximum = masked.reshape(channels, -1).max(axis=1)
+
         # what the map reader says about my cell and about the cell each move takes us to
         at_my_cell = feature_map[:, features.my_xy[0], features.my_xy[1]]
         at_destination = feature_map[:, features.destination_xy[:, 0], features.destination_xy[:, 1]].T
@@ -801,44 +938,50 @@ class PolicyNetwork(object):
             features.move_numbers,
         ], axis=1).astype(np.float32)
 
-        #move scorer: fully connected layers with ReLU in between (not after the last one)
+
+        # Move scorer: fully connected layers with ReLU in between (not after the last one)
         hidden = rows
         for layer in range(self.num_dense_layers):
             hidden = hidden.dot(weights['actor%d.w' % layer].T) + weights['actor%d.b' % layer]
             if layer < self.num_dense_layers - 1:
                 np.maximum(hidden, 0, out=hidden)
+
+        # one score per move
         scores = hidden[:, 0].astype(np.float32)
-        #illegal moves can never be the best
+
+        # Illegal moves can never be the best
         scores[~features.legal] = ILLEGAL_SCORE
         return scores
 
 
-#we build the network from the weights stored at the end of this file
+# we build the network from the weights stored at the end of this file
+# (they are inside the file as text bc the contest only takes one file, no .npz next to it)
 def load_network():
     weights = {}
     for name in NETWORK_WEIGHTS:
         shape, text = NETWORK_WEIGHTS[name]
-        #base64 text -> the bytes of the numbers (float32, little endian "<f4") -> array with the layer's shape
+
+        #Base64 text -> the bytes of the numbers (float32, little endian "<f4") -> array with the layer's shape
         numbers = np.frombuffer(base64.b64decode(text), dtype='<f4')
         weights[name] = numbers.reshape(shape).astype(np.float32)
+
     return PolicyNetwork(weights, NETWORK_SETTINGS)
 
 
-# Escape table (can a ghost force a catch?)
 
-#a small 2 player game: our pacman on the enemy half against ONE enemy ghost that stays on its own half
-#they move one after the other. our pacman is safe when it gets back to our half or eats an enemy capsule
-#for every pair (pacman cell, ghost cell) we want to know if the ghost can force a catch whatever our
-#pacman does. "retrograde analysis" gives the exact answer, we work backwards from the catches:
-#  start:  positions where the ghost can step onto the pacman are lost for us
-#  repeat: with the pacman to move, a position is lost if EVERY pacman move goes to a lost position
-#          with the ghost to move, a position is lost if SOME ghost move goes to a lost position
-#  until nothing changes. the positions that never got marked as lost are the ones we can escape from
-#the table depends on which enemy capsules are still there, so we build one table per set of capsules
+# ESCAPE  TABLE
+
+
+#our pacman on the enemy half vs 1 ghost: can the ghost catch us whatever we do?
+#we solve it backwards for every (pacman cell, ghost cell): positions where the ghost catches us are lost,
+#then with us to move its lost if ALL our moves are lost, with the ghost to move its lost if ONE of its
+#moves is lost. repeat untilll nothing changes. one table per set of capsules left.
+#exact but only 1 ghost at a time (with 2 we check both). A search with both ghosts together didnt help
+
 
 class EscapeTable(object):
     def __init__(self, maze, capsule_cells):
-        #give the cells of the enemy half their own numbers 0..n-1 ("local" numbers) so the tables are n x n
+        # Give the cells of the enemy half their own numbers 0..n-1  so the tables are n x n
         enemy_half_cells = np.where(~maze.own_side)[0]
         n = len(enemy_half_cells)
         self.local_number = -np.ones(maze.num_cells, dtype=np.int64)
@@ -846,7 +989,7 @@ class EscapeTable(object):
         capsule_cells = set(int(cell) for cell in capsule_cells)
 
         #for each local cell and move: where the pacman and the ghost end up, and if that pacman move is
-        #safe (our half or a capsule). a move into a wall stays in place. the ghost cant cross to our
+        #safe (our half or a capsule). A move into a wall stays in place. Tshe ghost cant cross to our
         #half so that ghost move also stays in place
         pacman_next = np.zeros((n, NUM_ACTIONS), dtype=np.int64)
         pacman_move_is_safe = np.zeros((n, NUM_ACTIONS), dtype=bool)
@@ -855,72 +998,91 @@ class EscapeTable(object):
             cell = enemy_half_cells[local]
             for action in range(NUM_ACTIONS):
                 target = int(maze.neighbour[cell, action])
-                #wall
+
+                # wall
                 if target < 0:
                     pacman_next[local, action] = local
                     ghost_next[local, action] = local
+
                 #crosses to our half: the pacman is safe (pacman_next doesnt matter then)
                 elif maze.own_side[target]:
                     pacman_next[local, action] = local
                     pacman_move_is_safe[local, action] = True
                     ghost_next[local, action] = local
+
                 # normal move inside the enemy half
                 else:
                     pacman_next[local, action] = self.local_number[target]
                     pacman_move_is_safe[local, action] = target in capsule_cells
                     ghost_next[local, action] = self.local_number[target]
 
-        #all the tables below are indexed [pacman local cell, ghost local cell]
+        # all the tables below are indexed [pacman local cell, ghost local cell]
         all_cells = np.arange(n)
-        #pacman_walks_into_ghost[action][p, g]: that pacman move steps onto the ghost (and isnt safe)
+
+        #Pacman_walks_into_ghost[action][p, g]: that pacman move steps onto the ghost (and isnt safe)
         pacman_walks_into_ghost = []
+
         # ghost_walks_onto_pacman[action][p, g]: that ghost move steps onto the pacman
         ghost_walks_onto_pacman = []
         for action in range(NUM_ACTIONS):
             pacman_walks_into_ghost.append((pacman_next[:, action][:, None] == all_cells[None, :])
                                            & ~pacman_move_is_safe[:, action][:, None])
+
             ghost_walks_onto_pacman.append(ghost_next[:, action][None, :] == all_cells[:, None])
 
-        #lost_if_ghost_moves[p, g]: the ghost moves next and it can force a catch
-        #to start: the positions where the ghost can catch us right away
+
+        # Lost_if_ghost_moves[p, g]: the ghost moves next and it can force a catch
+        # to start: the positions where the ghost can catch us right away (its next to us)
         lost_if_ghost_moves = np.zeros((n, n), dtype=bool)
         for action in range(NUM_ACTIONS):
             lost_if_ghost_moves |= ghost_walks_onto_pacman[action]
-        #lost_if_pacman_moves[p, g]: the pacman moves next and every move loses
+
+        #Lost_if_pacman_moves[p, g]: the pacman moves next and every move loses
         lost_if_pacman_moves = np.zeros((n, n), dtype=bool)
 
-        #we do the whole table at once with numpy instead of one position at a time (much faster)
+        # We do the whole table at once with numpy instead of one position at a time (much faster)
+        # each round looks 1 move further ahead, usually it stops after a few dozen rounds
         self.rounds = 0
         while True:
             self.rounds += 1
-            #pacman to move: lost if every move is not safe and walks into the ghost or into a position
-            #that is lost when the ghost moves next
+
+
+            # Pacman to move: lost if every move is not safe and walks into the ghost or into a position
+            # that is lost when the ghost moves next
             new_lost_if_pacman_moves = np.ones((n, n), dtype=bool)
             for action in range(NUM_ACTIONS):
                 lost_after_this_move = (pacman_walks_into_ghost[action]
                                         | lost_if_ghost_moves[pacman_next[:, action], :])
+
                 new_lost_if_pacman_moves &= ~pacman_move_is_safe[:, action][:, None] & lost_after_this_move
-            # ghost to move: lost if some ghost move catches the pacman or goes to a position that is lost
-            #when the pacman moves next
+
+            # Ghost to move: lost if some ghost move catches the pacman or goes to a position that is lost
+            # when the pacman moves next
             new_lost_if_ghost_moves = lost_if_ghost_moves.copy()
             for action in range(NUM_ACTIONS):
                 new_lost_if_ghost_moves |= (ghost_walks_onto_pacman[action]
                                             | new_lost_if_pacman_moves[:, ghost_next[:, action]])
-            #stop when a round doesnt mark anything new
+
+            #Stop when a round doesnt mark anything new
             nothing_changed = ((new_lost_if_ghost_moves == lost_if_ghost_moves).all()
                                and (new_lost_if_pacman_moves == lost_if_pacman_moves).all())
+
             lost_if_pacman_moves = new_lost_if_pacman_moves
             lost_if_ghost_moves = new_lost_if_ghost_moves
             if nothing_changed:
                 break
+
         self.lost_if_pacman_moves = lost_if_pacman_moves
         self.lost_if_ghost_moves = lost_if_ghost_moves
 
-    #our pacman just moved to pacman_cell (on the enemy half) and the ghost moves next: can it catch us?
+
+    #Our pacman just moved to pacman_cell (on the enemy half) and the ghost moves next: can it catch us?
     def caught_after_move(self, pacman_cell, ghost_cell):
-        # we walked right into it
+        # We walked right into it
         if pacman_cell == ghost_cell:
             return True
+
+        # Look it up in the table (with the local numbers of the enemy half)
         return bool(self.lost_if_ghost_moves[self.local_number[pacman_cell], self.local_number[ghost_cell]])
 
 
@@ -928,72 +1090,83 @@ class EscapeTable(object):
 class EscapeChecker(object):
     def __init__(self, maze, enemy_capsule_cells):
         self.maze = maze
-        #set of capsules left -> its table
+
+        # set of capsules left -> its table
         self.tables = {}
         capsules = sorted(int(cell) for cell in enemy_capsule_cells)
-        #build all the tables now (we have 15 s at the start and each one takes a few milliseconds)
+
+        #Build all the tables now (we have 15 s at the start and each one takes a few milliseconds)
         #with more than 3 capsules there would be too many sets, then we build them when we need them
         if len(capsules) <= 3:
-            #every subset of the capsules: none, each one alone, each pair, ...
+            #every subset of the capsules: none, each one alone, each pair, etc
             for size in range(len(capsules) + 1):
                 for remaining in itertools.combinations(capsules, size):
                     self.tables[frozenset(remaining)] = EscapeTable(maze, remaining)
 
-    #the table for the capsules that are left (build it if we dont have it yet)
+
+    #the table for the capsules that are left 
     def table_for(self, capsule_cells):
         key = frozenset(int(cell) for cell in capsule_cells)
         if key not in self.tables:
             self.tables[key] = EscapeTable(self.maze, key)
+
         return self.tables[key]
 
-    #unsafe[action] = True if that move lets one of the ghosts force a catch
+
+    # unsafe[action] = True if that move lets one of the ghosts force a catch
     def unsafe_moves(self, my_cell, legal, ghost_cells, capsule_cells):
         maze = self.maze
+
+        #the table for the capsules that are still there right now
         table = self.table_for(capsule_cells)
         capsule_cells = set(int(cell) for cell in capsule_cells)
         unsafe = np.zeros(NUM_ACTIONS, dtype=bool)
         for action in range(NUM_ACTIONS):
             if not legal[action]:
                 continue
+
+            # where the move takes us (a wall = we stay)
             destination = int(maze.neighbour[my_cell, action])
             if destination < 0:
                 destination = my_cell
+
             # going home or eating a capsule is always safe
             if maze.own_side[destination] or destination in capsule_cells:
                 continue
-            #unsafe if any of the ghosts can catch us from there
+
+            # Unsafe if any of the ghosts can catch us from there
             for ghost_cell in ghost_cells:
                 if table.caught_after_move(destination, ghost_cell):
                     unsafe[action] = True
                     break
+
         return unsafe
 
 
-#cells of the capsules on the enemy half (the ones our pacman can eat)
+# Cells of the capsules on the enemy half (the ones our pacman can eat)
 def enemy_capsule_cells(maze, state):
     cells = []
     for capsule in state.data.capsules:
         cell = maze.cell_of(capsule)
         if not maze.own_side[cell]:
             cells.append(cell)
+
     return cells
 
 
-
-
-#the contest engine calls this
 def create_team(first_index, second_index, is_red, **unused_options):
-    #both agents get the same shared object (same network, same tracker, same escape tables)
+    # both agents get the same shared object (same network, same tracker, same escape tables)
     shared = TeamShared()
     return [DeepClaniolAgent(first_index, shared), DeepClaniolAgent(second_index, shared)]
 
 
-#what our 2 agents share during a game: the network, the features (maze info and opponent tracker)
-#and the escape tables
+# What our 2 agents share during a game: the network, the features (maze info and opponent tracker)
+# and the escape tables
 class TeamShared(object):
     def __init__(self):
         self.network = load_network()
-        #these are made in setup bc we need the game state for them
+
+        # these are made in setup bc we need the game state for them
         self.encoder = None
         self.escape = None
         self.maze_images = None
@@ -1001,33 +1174,47 @@ class TeamShared(object):
         self.canvas_width = None
         self.canvas_height = None
 
-    #both agents call this at the start of the game but only the first call does the work
+        #for the loop breaker, shared by both agents
+        self.loop_score = None
+        self.quiet_decisions = 0
+        self.invasions = []
+
+
+    # Both agents call this at the start of the game but only the first call does the work
     def setup(self, game_state, index, distancer):
         if self.encoder is not None:
             return
+
+        # which team are we and who is on it
         is_red = game_state.is_on_red_team(index)
         if is_red:
             team = game_state.get_red_team_indices()
         else:
             team = game_state.get_blue_team_indices()
+
         self.encoder = FeatureEncoder(game_state, team, is_red, distancer)
         maze = self.encoder.maze
 
-        #the network images are at least 34 x 18, squares outside the maze count as walls
+        # the network images are at least 34 x 18, squares outside the maze count as walls
         self.canvas_width = max(IMAGE_WIDTH, maze.width)
         self.canvas_height = max(IMAGE_HEIGHT, maze.height)
         self.maze_images = place_on_canvas(maze.maze_images, self.canvas_width, self.canvas_height, 0)
+
+        # outside the maze = wall (image 0), like in training
         self.maze_images[0, maze.width:, :] = 1.0
         self.maze_images[0, :, maze.height:] = 1.0
+
         # 1 inside the maze, 0 outside (for the averages of the network)
         self.maze_mask = np.zeros((self.canvas_width, self.canvas_height), dtype=np.float32)
         self.maze_mask[:maze.width, :maze.height] = 1.0
 
-        #build the escape tables now
+        # build the escape tables now (we have 15 s at the start, the tables take well under 1 s)
         self.escape = EscapeChecker(maze, enemy_capsule_cells(maze, game_state))
 
-    #the 10 board images on the network canvas as float32 (the probability maps go from 0-255 to 0-1)
+
+    # the 10 board images on the network canvas as float32 (the probability maps go from 0-255 to 0-1)
     def network_images(self, features):
+        # images 0-1 never change, 2-7 and 8-9 change every move
         pieces = place_on_canvas(features.piece_images, self.canvas_width, self.canvas_height, False)
         beliefs = place_on_canvas(features.belief_images, self.canvas_width, self.canvas_height, 0)
         images = np.empty((NUM_IMAGES, self.canvas_width, self.canvas_height), dtype=np.float32)
@@ -1040,84 +1227,300 @@ class TeamShared(object):
 class DeepClaniolAgent(CaptureAgent):
     def __init__(self, index, shared):
         CaptureAgent.__init__(self, index)
+
+        #the object both agents share
         self.shared = shared
 
+        # for the loop breaker (we had many games lost becuase the pacmans would get stuck in a loop so we tried to break it)
+        self.loop_history = []
+        self.loop_gate = None
+        self.loop_food = None
+        self.loop_steps = 0
+
+
     def register_initial_state(self, game_state):
-        #squares (self.distancer), we copy them into our own table in MazeInfo
+        # The engine's CaptureAgent computes the maze distance between all pairs of
+        # squares (self.distancer), we copy them into our own table in MazeInfo
         CaptureAgent.register_initial_state(self, game_state)
         self.start = game_state.get_agent_position(self.index)
         self.shared.setup(game_state, self.index, self.distancer)
 
+
+    # the engine calls this every turn (we have 1 s, we take a few ms)
     def get_action(self, game_state):
         try:
             return self.choose_move(game_state)
         except Exception:
-            #if something goes wrong we dont crash, we just stay where we are
+            # If something goes wrong we dont crash, we just stay where we are
             legal = game_state.get_legal_actions(self.index)
             if 'Stop' in legal:
                 return 'Stop'
+
             return legal[0]
+
 
     def choose_move(self, game_state):
         shared = self.shared
-        #game state -> features -> images -> score of each move
+
+        # Game state -> features -> images -> score of each move
         features = shared.encoder.encode(game_state, self.index)
         images = shared.network_images(features)
         scores = shared.network.move_scores(images, shared.maze_mask, features)
+
         # the move the network likes the most
         action = int(np.argmax(scores))
+
+        #the loop breaker can send us accross the border through another entrance
+        action = self.break_loop(game_state, features, scores, action)
+
         #the escape table can change it if it walks into a forced catch
         action = self.escape_check(game_state, features, scores, action)
-        #back to the engine's move name (rotated back if we are blue)
+
+        # Back to the engine's move name (rotated back if we are blue)
         return shared.encoder.maze.engine_action(action)
 
-    #if the move lets a ghost we can see force a catch, change it for the safe move with the best score
+
+    #When the game is stuck (nothing happens, we are not winning) the agent goes through another entrance
+    #why: 6 of our tournament games ended 0-0 walking back and forth at the border, the network never
+    #learned to try somewhere else. it wins a lot of those draws now and almost never changes other games
+    def break_loop(self, game_state, features, scores, action):
+        shared = self.shared
+        maze = shared.encoder.maze
+        my_cell = maze.cell_of(game_state.data.agent_states[self.index].get_position())
+
+        #score from our point of view
+        score = game_state.data.score
+        if not maze.is_red:
+            score = -score
+
+        # both agents update these every move
+        changed = shared.loop_score is not None and score != shared.loop_score
+        shared.loop_score = score
+        if changed:
+            shared.quiet_decisions = 0
+        else:
+            shared.quiet_decisions += 1
+
+        #is an enemy on our half right now
+        invaded = False
+        for opponent in shared.encoder.opponents:
+            if game_state.data.agent_states[opponent].is_pacman:
+                invaded = True
+
+        shared.invasions.append(invaded)
+
+        #only remember the last 16 and the last 12 cells
+        del shared.invasions[:-16]
+        self.loop_history.append(my_cell)
+        del self.loop_history[:-12]
+
+        # both teammates can be sent through a different entrance
+
+
+        #scoring, enemies coming in or an enemy carrying food ends the plan
+        #(then the network decides again, we dont want to leave our half open when they attack)
+        #the plan also ends after 24 moves so it can never take over the whole game
+        recent_invasions = 0
+        for was_invaded in shared.invasions:
+            if was_invaded:
+                recent_invasions += 1
+
+        danger = recent_invasions > 2
+        for opponent in shared.encoder.opponents:
+            opponent_state = game_state.data.agent_states[opponent]
+            if opponent_state.is_pacman and opponent_state.num_carrying > 0:
+                danger = True
+
+        if changed or danger or score > 0 or self.loop_steps >= 24:
+            self.loop_gate = None
+            self.loop_food = None
+            self.loop_steps = 0
+
+        if self.loop_gate is None:
+            history = self.loop_history
+
+            #times we went back to the cell we were at 2 moves ago
+            reversals = 0
+            for t in range(2, len(history)):
+                if history[t] == history[t - 2] and history[t] != history[t - 1]:
+                    reversals += 1
+
+            small_area = len(history) == 12 and len(set(history)) <= 4
+            border_distance = int(maze.distance[my_cell, maze.border_cells[0]])
+            for border_cell in maze.border_cells:
+                if int(maze.distance[my_cell, border_cell]) < border_distance:
+                    border_distance = int(maze.distance[my_cell, border_cell])
+
+            near_border = border_distance <= 3
+
+            #only in the second half (timeleft counts all 4 agents, 1200 total), tied or losing,
+            #after 32 decisions without the score changing, close to the border and going back and forth
+            if (score > 0 or danger or game_state.data.timeleft > 600 or
+                    shared.quiet_decisions < 32 or not near_border or
+                    (reversals < 7 and not small_area)):
+
+                return action
+
+            food = self.get_food(game_state).as_list()
+            if not food:
+                return action
+
+            #the border cell closest to us
+            nearest = maze.border_cells[0]
+            for border_cell in maze.border_cells:
+                if int(maze.distance[my_cell, border_cell]) < int(maze.distance[my_cell, nearest]):
+                    nearest = border_cell
+
+            # Every other entrance (at least 4 away from this one) that has a way across
+            choices = []
+            for gate in maze.border_cells:
+                if int(maze.distance[gate, nearest]) < 4:
+                    continue
+
+                across = []
+                for action_number in range(4):
+                    next_cell = int(maze.neighbour[gate, action_number])
+                    if next_cell >= 0 and not maze.own_side[next_cell]:
+                        across.append(next_cell)
+
+                if not across:
+                    continue
+
+                # how far the closest food is from the other side of this entrance
+                reach = int(maze.distance[across[0], maze.cell_of(food[0])])
+                for dot in food:
+                    reach = min(reach, int(maze.distance[across[0], maze.cell_of(dot)]))
+
+                choices.append((reach + int(maze.distance[my_cell, gate]), int(gate), across[0]))
+
+            if not choices:
+                return action
+
+            # the best entrance, the lowest number wins a tie
+            best_choice = choices[0]
+            for choice in choices:
+                if choice < best_choice:
+                    best_choice = choice
+
+            self.loop_gate = best_choice[1]
+
+            #the food closest to that entrance
+            self.loop_food = maze.cell_of(food[0])
+            for dot in food:
+                dot_cell = maze.cell_of(dot)
+                if maze.distance[self.loop_gate, dot_cell] < maze.distance[self.loop_gate, self.loop_food]:
+                    self.loop_food = dot_cell
+
+            self.loop_steps = 0
+
+        self.loop_steps += 1
+
+
+        #if we are deep on the enemy half already give up the plan
+        if not maze.own_side[my_cell] and maze.distance_home[my_cell] >= 3:
+            self.loop_gate = None
+            self.loop_food = None
+            self.loop_steps = 0
+            return action
+
+
+        #Where to go: the entrance, then across it, then to the food
+        if my_cell == self.loop_gate:
+            target = self.loop_food
+            for action_number in range(4):
+                next_cell = int(maze.neighbour[my_cell, action_number])
+                if next_cell >= 0 and not maze.own_side[next_cell]:
+                    target = next_cell
+                    break
+        elif maze.own_side[my_cell]:
+            target = self.loop_gate
+        else:
+            target = self.loop_food
+
+        #moves that get us closer to the target
+        #(we only choose the direction, between those moves the network still picks, and the escape check after this
+        #can still say no if a ghost would catch us)
+        closer_moves = []
+        for action_number in range(4):
+            next_cell = int(maze.neighbour[my_cell, action_number])
+            if features.legal[action_number] and next_cell >= 0:
+                if maze.distance[next_cell, target] < maze.distance[my_cell, target]:
+                    closer_moves.append(action_number)
+
+        if not closer_moves:
+            return action
+
+        #the one the network likes the most
+        best = closer_moves[0]
+        for action_number in closer_moves:
+            if scores[action_number] > scores[best]:
+                best = action_number
+
+        return best
+
+
+    #If the move lets a ghost we can see force a catch, change it for the safe move with the best score
+    # it only removes bad moves, the network still chooses between the rest
     def escape_check(self, game_state, features, scores, action):
         shared = self.shared
         maze = shared.encoder.maze
         my_cell = maze.cell_of(game_state.data.agent_states[self.index].get_position())
 
-        #enemy ghosts we can see (not scared, or almost not scared anymore) that are on their own half
+        #Enemy ghosts we can see (not scared, or almost not scared anymore) that are on their own half
         ghost_cells = []
         for opponent in shared.encoder.opponents:
             opponent_state = game_state.data.agent_states[opponent]
             if opponent_state.is_pacman or opponent_state.scared_timer > 2:
                 continue
+
             position = opponent_state.get_position()
-            #we cant see it
+
+            # We cant see it
             if position is None:
                 continue
+
             ghost_cell = maze.cell_of(position)
             if not maze.own_side[ghost_cell]:
                 ghost_cells.append(ghost_cell)
-        #no dangerous ghost around: keep the network's move
+
+        #No dangerous ghost around: keep the network's move
         if not ghost_cells:
             return action
 
+        #which of our moves let one of those ghosts force a catch
         unsafe = shared.escape.unsafe_moves(my_cell, features.legal, ghost_cells,
                                             enemy_capsule_cells(maze, game_state))
+
         # the network's move is fine
         if not unsafe[action]:
             return action
+
+        #the other moves that are legal and safe
         safe_moves = []
         for other in range(NUM_ACTIONS):
             if features.legal[other] and not unsafe[other]:
                 safe_moves.append(other)
+
         #every move loses anyway: keep the network's move
         if not safe_moves:
             return action
-        #the safe move with the best score
+
+        #The safe move with the best score
         best = safe_moves[0]
         for other in safe_moves:
             if scores[other] > scores[best]:
                 best = other
+
         return best
 
+
+    # End of the game, nothing to do (we dont learn during the contest)
     def final(self, game_state):
         pass
 
 
-# Network weights
+
+# NETWORK WEIGHTS
 #the sizes of the network (the PolicyNetwork reads these)
 NETWORK_SETTINGS = {
     #one 3x3 convolution with 32 channels
@@ -1128,8 +1531,8 @@ NETWORK_SETTINGS = {
     'actor_hidden': [128, 64],
 }
 
-#the trained weights: layer name (shape, base64 text of the float32 numbers)
-#".w" are the weights and ".b" the biases. load_network() turns them back into arrays when the game starts
+#the trained weights
+#.w: weights and .b: biases. load_network() turns them back into arrays when the game starts
 
 NETWORK_WEIGHTS = {
     'conv0.w': ((32, 10, 3, 3), """
